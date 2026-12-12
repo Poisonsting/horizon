@@ -137,6 +137,7 @@ impl PlayerMotion {
             in_powder_snow: false,
             was_in_powder_snow: false,
             ticks_frozen: 0,
+            no_gravity: false,
             leather_boots: false,
             freeze_immune: false,
             breathes_under_water: false,
