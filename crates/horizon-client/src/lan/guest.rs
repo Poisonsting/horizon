@@ -77,6 +77,8 @@ pub struct SavedBody {
     /// `Entity.tickCount`: lived ticks of the player body (carried in memory
     /// across swaps; defaults to 0 when loaded from a player file).
     pub tick_count: i32,
+    /// `NoGravity`: the body never falls (`LivingEntity.getDefaultGravity`).
+    pub no_gravity: bool,
     /// `Invulnerable` and its `invulnerableTime` window (arismoko/horizon#916), the same
     /// tags the host's own save keeps.
     pub invulnerable: bool,
@@ -103,6 +105,7 @@ impl SavedBody {
             food_tick_timer: motion.health.food.timer,
             ticks_frozen: motion.ticks_frozen,
             tick_count: motion.health.tick_count,
+            no_gravity: motion.no_gravity,
             invulnerable: motion.health.permanently_invulnerable,
             invulnerable_time: motion.health.invulnerable_time,
             impulse: motion.impulse,
@@ -120,6 +123,7 @@ impl SavedBody {
         motion.health.food.timer = self.food_tick_timer;
         motion.ticks_frozen = self.ticks_frozen;
         motion.health.tick_count = self.tick_count;
+        motion.no_gravity = self.no_gravity;
         motion.health.permanently_invulnerable = self.invulnerable;
         motion.health.invulnerable_time = self.invulnerable_time;
         motion.impulse = self.impulse;
@@ -664,6 +668,8 @@ pub struct Guest {
     /// defaults until either changes.
     pub sent_air: (i32, f32),
     pub sent_frozen: i32,
+    /// `Entity.DATA_NO_GRAVITY_ID` the player's client was last sent about itself.
+    pub sent_no_gravity: bool,
     /// The shared flags (Entity.DATA_SHARED_FLAGS_ID) the player's client was
     /// last sent about itself.
     pub sent_shared: i8,
@@ -1164,6 +1170,7 @@ impl Guest {
             sent_score: 0,
             sent_air: (300, 0.0),
             sent_frozen: 0,
+            sent_no_gravity: false,
             sent_shared: 0,
             glide_end_unsent: false,
             glide_landing: 0,

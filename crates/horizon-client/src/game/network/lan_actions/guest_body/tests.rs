@@ -53,6 +53,7 @@ fn co_located_guests_own_distinct_streams_and_restore_the_saved_body() {
         tick_count: 142,
         invulnerable: true,
         invulnerable_time: 7,
+        no_gravity: false,
         impulse: horizon_world::living_fall::ImpulseContext {
             reset_grace_time: 12,
             impact_position: Some(Vec3::new(0.5, 80.0, 0.5)),
