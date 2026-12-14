@@ -580,6 +580,9 @@ pub struct Guest {
     pub carried_hit: Option<std::sync::Arc<crate::health::AcceptedHit>>,
     /// `Entity.tickCount` across a trip to another level (`ServerPlayer.teleport` keeps the object).
     pub carried_ticks: Option<i32>,
+    /// `Entity.isNoGravity` across a trip to another level: the flag follows
+    /// the same living body, as `carried_ticks` does.
+    pub carried_no_gravity: bool,
     /// The vehicle the player's file names (`saveParentVehicle`'s "RootVehicle"), for the next login.
     pub saved_vehicle: Option<[i32; 4]>,
     /// Server ticks `saved_vehicle` has waited, the guest ready to ride, for its vehicle to be in the world.
@@ -1128,6 +1131,7 @@ impl Guest {
             carried_attributes: None,
             carried_hit: None,
             carried_ticks: None,
+            carried_no_gravity: false,
             saved_vehicle: None,
             saved_vehicle_waited: 0,
             logs_kept: None,
@@ -1697,6 +1701,7 @@ impl Guest {
             self.body_yaw = 0.0;
             self.carried_hit = None;
             self.carried_ticks = None;
+            self.carried_no_gravity = false;
             self.death_canceled = false;
             self.death_time = 0;
         }
@@ -1705,6 +1710,7 @@ impl Guest {
         if restore_all {
             self.carried_hit = m.health.accepted_hit.take();
             self.carried_ticks = Some(m.health.tick_count);
+            self.carried_no_gravity = m.no_gravity;
         }
         Some(m)
     }
