@@ -1811,6 +1811,8 @@
   "the {day} update": "{day} 的更新",
   "the {day}, {time} UTC update": "{day} {time} UTC 的更新",
   "under 1 MB": "不到 1 MB",
+  "unknown asset kind {kind}": "未知的资产类型 {kind}",
+  "unknown codec {codec}": "未知的编码 {codec}",
   "your Horizon version": "您的 Horizon 版本",
   "{code}: {owners}: {target}: {why}": "{code}：{owners}：{target}：{why}",
   "{commit} is not a build id": "{commit} 不是构建 id",
