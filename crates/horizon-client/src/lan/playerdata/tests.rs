@@ -1206,6 +1206,7 @@ fn a_saved_fall_particles_flag_comes_back_for_the_next_body() {
         food_tick_timer: 0,
         ticks_frozen: 0,
         tick_count: 0,
+        no_gravity: false,
         invulnerable: false,
         invulnerable_time: 0,
         impulse: Default::default(),
@@ -1461,6 +1462,7 @@ fn a_saved_no_gravity_comes_back_and_a_thaw_clears_it() {
         invulnerable: false,
         invulnerable_time: 0,
         impulse: Default::default(),
+        spawn_extra_particles_on_fall: false,
     };
     let mut g = guest();
     g.loaded_body = Some(flying(true));
