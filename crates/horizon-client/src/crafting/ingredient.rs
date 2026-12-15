@@ -136,6 +136,26 @@ impl Ingredient {
                 .is_none_or(|(_, kids)| kids.iter().all(Self::is_simple))
     }
 
+    /// The first plain item id this ingredient names that `items` does not
+    /// know, across its children.
+    pub fn unknown_item(&self, items: &Items) -> Option<String> {
+        // A mod-claimed custom kind answers its own ids; that is the mod's domain.
+        if self.custom.is_some() {
+            return None;
+        }
+        self.items
+            .iter()
+            .find(|id| items.get(id).is_none())
+            .cloned()
+            .or_else(|| {
+                self.children
+                    .as_ref()?
+                    .1
+                    .iter()
+                    .find_map(|k| k.unknown_item(items))
+            })
+    }
+
     /// The items of a list, in order.
     pub fn of(items: Vec<String>) -> Self {
         Self::new(IngredientData {

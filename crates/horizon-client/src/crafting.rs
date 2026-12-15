@@ -1713,6 +1713,68 @@ impl Crafter {
     }
 }
 
+/// The first id among a special recipe's ingredients that `items` does not know.
+fn unknown_in_special(special: &Special, items: &Items) -> Option<String> {
+    let check = |ingredient: &Ingredient| ingredient.unknown_item(items);
+    match special {
+        Special::BannerDuplicate { banner, .. } => check(banner),
+        Special::ShieldDecoration { banner, target, .. } => check(banner).or_else(|| check(target)),
+        Special::Transmute {
+            input, material, ..
+        } => check(input).or_else(|| check(material)),
+        Special::Dye { target, dye, .. } => check(target).or_else(|| check(dye)),
+        Special::Imbue {
+            source, material, ..
+        } => check(source).or_else(|| check(material)),
+        Special::BookCloning {
+            source, material, ..
+        } => check(source).or_else(|| check(material)),
+        Special::FireworkRocket {
+            shell, fuel, star, ..
+        } => check(shell).or_else(|| check(fuel)).or_else(|| check(star)),
+        Special::FireworkStar {
+            dye,
+            fuel,
+            trail,
+            twinkle,
+            shapes,
+            ..
+        } => check(dye)
+            .or_else(|| check(fuel))
+            .or_else(|| check(trail))
+            .or_else(|| check(twinkle))
+            .or_else(|| shapes.iter().find_map(|(_, ingredient)| check(ingredient))),
+        Special::FireworkStarFade { dye, target, .. } => check(dye).or_else(|| check(target)),
+        Special::MapExtending { map, material, .. } => check(map).or_else(|| check(material)),
+        Special::DecoratedPot {
+            back,
+            left,
+            right,
+            front,
+            ..
+        } => check(back)
+            .or_else(|| check(left))
+            .or_else(|| check(right))
+            .or_else(|| check(front)),
+        Special::RepairItem => None,
+    }
+}
+
+/// The first id among a recipe's ingredients that `items` does not know.
+fn unknown_in_recipe(recipe: &Recipe, items: &Items) -> Option<String> {
+    match recipe {
+        Recipe::Shaped { cells, .. } => cells
+            .iter()
+            .flatten()
+            .find_map(|cell| cell.unknown_item(items)),
+        Recipe::Shapeless { ingredients, .. } => ingredients
+            .iter()
+            .find_map(|ingredient| ingredient.unknown_item(items)),
+        Recipe::Special(special) => unknown_in_special(special, items),
+        Recipe::Mod(_) => None,
+    }
+}
+
 impl Recipes {
     pub fn empty() -> Self {
         Self {
@@ -2021,6 +2083,11 @@ impl Recipes {
                 | "minecraft:smoking"
                 | "minecraft:campfire_cooking") => {
                     if let (Some(ingredient), Some(result)) = (ing("ingredient"), result()) {
+                        if let Some(id) = ingredient.unknown_item(items) {
+                            log::warn!(
+                                "recipes: {name}: unknown item {id}; the recipe still loads"
+                            );
+                        }
                         cooking.push(Cooking {
                             id: name.clone(),
                             category: text("category"),
@@ -2042,6 +2109,12 @@ impl Recipes {
                     None
                 }
             };
+            if let Some(id) = parsed
+                .as_ref()
+                .and_then(|recipe| unknown_in_recipe(recipe, items))
+            {
+                log::warn!("recipes: {name}: unknown item {id}; the recipe still loads");
+            }
             // `recipes_of_type` lists what the game parsed (a recipe it drops
             // is not in force), typed from that one parse; a type it doesn't
             // parse keeps only its file.
@@ -2358,6 +2431,36 @@ mod tests {
             .map(|r| r.id.as_str())
             .collect();
         assert_eq!(ids, ["minecraft:bare", "minecraft:empty"]);
+    }
+
+    /// A recipe naming an item `items` does not know still loads: one warn
+    /// per recipe names the unknown item, and the recipe stays in force.
+    #[test]
+    fn a_recipe_naming_an_unknown_item_still_loads_with_a_warn() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("data/minecraft/recipe");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(
+            folder.join("unknown.json"),
+            r#"{"type":"minecraft:crafting_shapeless","ingredients":["minecraft:unknown_item"],"result":{"id":"minecraft:stick"}}"#
+        )
+        .unwrap();
+
+        let items = Items::for_tests(Default::default());
+        let recipes = Recipes::load(
+            root.path(),
+            &items,
+            &PackOverlay::NONE,
+            &crate::test_resources::server_load(),
+        )
+        .unwrap();
+
+        assert_eq!(recipes.crafting.len(), 1);
+        let ids: Vec<&str> = recipes.by_type["minecraft:crafting"]
+            .iter()
+            .map(|r| r.id.as_str())
+            .collect();
+        assert_eq!(ids, ["minecraft:unknown"]);
     }
 
     #[test]
