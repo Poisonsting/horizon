@@ -1361,7 +1361,6 @@ horizon-client game::native_entity_sounds::tests::sound_sources_follow_the_entit
 horizon-client game::native_entity_state::detonate_tests::entity_detonate_explodes_primed_tnt_and_refuses_a_zombie lib daily resources
 horizon-client game::native_entity_state::fuse_tests::entity_set_fuse_writes_primed_tnt_and_refuses_a_negative_count lib daily resources
 horizon-client game::native_entity_state::tests::fire_ticks_reads_supported_entities_and_refuses_others lib daily resources
-horizon-client game::native_entity_state::tests::guest_no_gravity_write_updates_server_state lib daily resources
 horizon-client game::native_entity_state::tests::mob_setters_update_stored_state lib daily resources
 horizon-client game::native_entity_state::tests::player_frozen_write_updates_server_state lib daily resources
 horizon-client game::native_entity_state::tests::player_glowing_and_no_gravity_writes_update_server_state lib daily resources
