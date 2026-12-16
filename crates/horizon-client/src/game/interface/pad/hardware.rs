@@ -18,6 +18,8 @@ mod hid_layout;
 mod sdl_row;
 mod trigger_effects;
 mod triggers;
+#[cfg(target_os = "macos")]
+mod gamecontroller;
 
 /// The controllers gilrs sees and the pads' own outputs.
 #[derive(Default)]
@@ -59,6 +61,12 @@ pub(super) struct Devices {
     routed: Option<Vec<Value>>,
     /// While `PadRouter` has the reader and isn't lending it: vibrations it hasn't played yet.
     routed_rumbles: Vec<gamepad::Pulse>,
+    /// macOS: when the reader opened; a pad's silence is measured from it.
+    #[cfg(target_os = "macos")]
+    opened: Option<Instant>,
+    /// macOS: GameController reads a silent pad's input in gilrs' place.
+    #[cfg(target_os = "macos")]
+    gamecontroller: bool,
 }
 
 /// `pad status`'s line for a controller. `uuid` is the id an SDL mapping row starts with, so a
@@ -189,13 +197,20 @@ impl Devices {
             (None, Some(routed)) => routed.clone(),
             (None, None) => Vec::new(),
         };
-        json!({
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+        let mut status = json!({
             "backend": self.gilrs.is_some() || self.routed.is_some(),
             "controllers": pads,
             "dualsense_output": self.output.as_ref().and_then(|o| o.open()).map(|t| format!("{t:?}")),
             "pad_output": self.xbox_output.as_ref().and_then(|o| o.open()).map(|t| format!("{t:?}")),
             "trigger_effects": self.shown.map(|s| s.triggers),
-        })
+        });
+        // macOS: whether GameController's reader is playing a silent pad's input.
+        #[cfg(target_os = "macos")]
+        {
+            status["gamecontroller"] = json!(self.gamecontroller);
+        }
+        status
     }
 }
 
@@ -414,6 +429,10 @@ impl Pads {
         }
         self.devices.started = true;
         self.devices.gilrs = open_reader();
+        #[cfg(target_os = "macos")]
+        {
+            self.devices.opened = Some(Instant::now());
+        }
         if let Some(gilrs) = &self.devices.gilrs {
             self.devices
                 .known
@@ -442,6 +461,11 @@ impl Pads {
             self.devices.xbox = false;
             self.devices.dualshock = false;
             self.devices.drop_xbox_output();
+            #[cfg(target_os = "macos")]
+            {
+                self.devices.opened = None;
+                self.devices.gamecontroller = false;
+            }
             self.devices.shown = None;
         }
     }
@@ -523,6 +547,28 @@ impl Pads {
             }
             if moves(&event) {
                 self.seen.see(&state_of(&gilrs.gamepad(id)));
+            }
+        }
+        // macOS: a pad gilrs lists but never feeds events to is read through GameController
+        // once its silence runs out; a pad that talks again takes its input back.
+        #[cfg(target_os = "macos")]
+        {
+            if self.devices.active.is_some() {
+                self.devices.gamecontroller = false;
+            }
+            let quiet = self
+                .devices
+                .opened
+                .is_some_and(|opened| opened.elapsed() > gamecontroller::SILENCE);
+            if self.devices.gamecontroller || (quiet && self.devices.active.is_none()) {
+                if let Some(profile) = gamecontroller::poll() {
+                    if !self.devices.gamecontroller {
+                        self.devices.gamecontroller = true;
+                        gamecontroller::log_adopted();
+                    }
+                    return gamecontroller::read_state(&profile);
+                }
+                self.devices.gamecontroller = false;
             }
         }
         // Another pad, or none: its A going away isn't a release.

@@ -119,6 +119,10 @@ wgpu = { version = "30.0.1", default-features = false, features = ["dx12"] }
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSWindow", "NSScreen"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString"] }
+# GameController fallback for the pad backend (game/interface/pad/hardware/gamecontroller.rs):
+# the objc2 GameController read itself lives here, since this crate forbids unsafe code and
+# every GameController call is unsafe (horizon-gamecontroller, like horizon-hdr).
+horizon-gamecontroller = { path = "../horizon-gamecontroller" }
 
 [target.'cfg(target_os = "android")'.dependencies]
 winit = { version = "0.30.13", features = ["android-native-activity"] }
