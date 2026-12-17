@@ -35,8 +35,9 @@ the same pad fine. When the reader opened but no pad has made input for two
 seconds and none is active, the game adopts the first attached controller
 (`horizon-gamecontroller`) and polls it once per frame instead; its input
 plays exactly like gilrs' own, and a pad that talks again cancels the
-takeover that frame. `pad status` reports `gamecontroller: true` while it
-reads one, and the log says `Controller input via GameController ...` once.
+takeover that frame. `pad status` lists the pads GameController's reader
+reads under `gamecontroller`, and the log says `Controller input via
+GameController ...` once per pad.
 The read is main-thread-only, which the game's poll already is.
 
 - The pure logic (mapping table, deadzones and curves, button edges, the

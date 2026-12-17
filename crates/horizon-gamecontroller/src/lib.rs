@@ -37,8 +37,10 @@ pub fn read_state(pad: &GamepadProfile) -> PadState {
     }
     // Triggers rest at 0 and pull to 1; `value()` is already 0..1.
     state.triggers = [pad.left_trigger, pad.right_trigger];
-    state.left = [pad.left_stick_x, pad.left_stick_y];
-    state.right = [pad.right_stick_x, pad.right_stick_y];
+    // Sticks rest at 0 and lean to -1..1; a pad that overshoots still reads as a
+    // full lean, the way `state_of` clamps gilrs' axes.
+    state.left = [pad.left_stick_x.clamp(-1.0, 1.0), pad.left_stick_y.clamp(-1.0, 1.0)];
+    state.right = [pad.right_stick_x.clamp(-1.0, 1.0), pad.right_stick_y.clamp(-1.0, 1.0)];
     state
 }
 
@@ -78,7 +80,7 @@ impl GamepadProfile {
 /// Read the first attached controller's buttons and axes, or `None` if none reports one.
 /// GameController wants the main thread, which the game's poll is.
 #[allow(deprecated)]
-pub fn poll() -> Option<GamepadProfile> {
+pub fn poll() -> Option<(GamepadProfile, Option<String>)> {
     let _main_thread = objc2::MainThreadMarker::new()?;
     // SAFETY: every object here is retained through the getter that returned it, and the
     // calls only read their state.
@@ -90,11 +92,11 @@ pub fn poll() -> Option<GamepadProfile> {
                 continue;
             }
             if let Some(ext) = controller.extendedGamepad() {
-                return Some(read_extended(&ext));
+                return Some((read_extended(&ext), describe_at(index)));
             }
             // The basic profile is deprecated but still the widest fallback.
             if let Some(pad) = controller.gamepad() {
-                return Some(read_gamepad(&pad));
+                return Some((read_gamepad(&pad), describe_at(index)));
             }
         }
     }
@@ -178,8 +180,8 @@ fn value(button: &objc2_game_controller::GCControllerButtonInput) -> f32 {
 }
 
 /// The one log line when the fallback takes over, naming the controller it reads.
-pub fn log_adopted() {
-    match describe() {
+pub fn log_adopted(name: Option<&str>) {
+    match name {
         Some(name) => {
             log::info!("Controller input via GameController (gilrs silent): {name}");
         }
@@ -189,35 +191,31 @@ pub fn log_adopted() {
     }
 }
 
-/// The first attached controller's vendor name and product category, for the log.
-fn describe() -> Option<String> {
-    let _main_thread = objc2::MainThreadMarker::new()?;
-    // SAFETY: every object here is retained through the getter that returned it; the name
+/// One attached controller's vendor name and product category ("Vendor (Category)"),
+/// or `None` if that controller reports no name.
+///
+/// `index` addresses a controller in the same list `poll()` walks, past the
+/// `isAttachedToDevice()` check.
+fn describe_at(index: usize) -> Option<String> {
+    // SAFETY: the object is retained through the getter that returned it; the name
     // strings are only read inside the pool they were made in, and the closure below
     // borrows nothing from outside the unsafe block.
     unsafe {
         use objc2_game_controller::GCDevice;
-        let controllers = objc2_game_controller::GCController::controllers();
-        for index in 0..controllers.count() {
-            let controller = controllers.objectAtIndex(index);
-            if !controller.isAttachedToDevice() {
-                continue;
-            }
-            let vendor = controller.vendorName();
-            let category = controller.productCategory();
-            return Some(autoreleasepool(|pool| {
-                let category = category.to_str(pool).to_owned();
-                match vendor {
-                    Some(vendor) => {
-                        let vendor = vendor.to_str(pool).to_owned();
-                        format!("{vendor} ({category})")
-                    }
-                    None => category,
+        let controller = objc2_game_controller::GCController::controllers().objectAtIndex(index);
+        let vendor = controller.vendorName();
+        let category = controller.productCategory();
+        Some(autoreleasepool(|pool| {
+            let category = category.to_str(pool).to_owned();
+            match vendor {
+                Some(vendor) => {
+                    let vendor = vendor.to_str(pool).to_owned();
+                    format!("{vendor} ({category})")
                 }
-            }));
-        }
+                None => category,
+            }
+        }))
     }
-    None
 }
 
 #[cfg(test)]
@@ -313,5 +311,18 @@ mod tests {
         let state = read_state(&profile);
         assert_eq!(state.left, [0.5, -1.0]);
         assert_eq!(state.right, [-0.25, 0.75]);
+    }
+
+    /// An axis past its range reads as a full lean, the way `state_of` clamps gilrs'.
+    #[test]
+    fn stick_axes_clamp_to_range() {
+        let mut profile = GamepadProfile::idle();
+        profile.left_stick_x = 1.5;
+        profile.left_stick_y = -2.0;
+        profile.right_stick_x = 0.0;
+        profile.right_stick_y = -1.0;
+        let state = read_state(&profile);
+        assert_eq!(state.left, [1.0, -1.0]);
+        assert_eq!(state.right, [0.0, -1.0]);
     }
 }

@@ -67,6 +67,16 @@ pub(super) struct Devices {
     /// macOS: GameController reads a silent pad's input in gilrs' place.
     #[cfg(target_os = "macos")]
     gamecontroller: bool,
+    /// macOS: the pads GameController's reader reads, for `pad status`.
+    #[cfg(target_os = "macos")]
+    gc_names: Vec<String>,
+    /// macOS: the GC pad names already logged and set as the device, so adoption
+    /// logs once and styles the glyphs once per pad.
+    #[cfg(target_os = "macos")]
+    gc_heard: Vec<String>,
+    /// macOS: whether GameController's reader played the last poll.
+    #[cfg(target_os = "macos")]
+    gc_playing: bool,
 }
 
 /// `pad status`'s line for a controller. `uuid` is the id an SDL mapping row starts with, so a
@@ -205,10 +215,10 @@ impl Devices {
             "pad_output": self.xbox_output.as_ref().and_then(|o| o.open()).map(|t| format!("{t:?}")),
             "trigger_effects": self.shown.map(|s| s.triggers),
         });
-        // macOS: whether GameController's reader is playing a silent pad's input.
+        // macOS: the pads GameController's reader reads, for `pad status`.
         #[cfg(target_os = "macos")]
         {
-            status["gamecontroller"] = json!(self.gamecontroller);
+            status["gamecontroller"] = json!(self.gc_names);
         }
         status
     }
@@ -465,6 +475,9 @@ impl Pads {
             {
                 self.devices.opened = None;
                 self.devices.gamecontroller = false;
+                self.devices.gc_names.clear();
+                self.devices.gc_heard.clear();
+                self.devices.gc_playing = false;
             }
             self.devices.shown = None;
         }
@@ -554,6 +567,14 @@ impl Pads {
         #[cfg(target_os = "macos")]
         {
             if self.devices.active.is_some() {
+                // The pad talking again is the only input this game honours now: the
+                // GameController pad's held buttons and opened menus do not carry over.
+                if std::mem::take(&mut self.devices.gc_playing) {
+                    self.seen = gamepad::Seen::broken();
+                    self.menu.armed = None;
+                    self.radial.cancel();
+                    self.menu.stop_craft();
+                }
                 self.devices.gamecontroller = false;
             }
             let quiet = self
@@ -561,14 +582,35 @@ impl Pads {
                 .opened
                 .is_some_and(|opened| opened.elapsed() > gamecontroller::SILENCE);
             if self.devices.gamecontroller || (quiet && self.devices.active.is_none()) {
-                if let Some(profile) = gamecontroller::poll() {
+                if let Some((profile, name)) = gamecontroller::poll() {
                     if !self.devices.gamecontroller {
                         self.devices.gamecontroller = true;
-                        gamecontroller::log_adopted();
+                        gamecontroller::log_adopted(name.as_deref());
+                        if let Some(name) = name.as_deref() {
+                            if !self.devices.gc_heard.contains(&name.to_owned()) {
+                                self.devices.gc_heard.push(name.to_owned());
+                                // Glyphs follow the pad the way a gilrs pad's do.
+                                self.style = style_of(name);
+                                self.device = Some(Device {
+                                    name: name.to_owned(),
+                                    vendor: None,
+                                    product: None,
+                                });
+                            }
+                        }
                     }
-                    return gamecontroller::read_state(&profile);
+                    self.devices.gc_names.clear();
+                    if let Some(name) = &name {
+                        self.devices.gc_names.push(name.clone());
+                    }
+                    let state = gamecontroller::read_state(&profile);
+                    keep_peaks(&mut self.peaks, [state.left, state.right]);
+                    self.seen.see(&state);
+                    self.devices.gc_playing = true;
+                    return state;
                 }
                 self.devices.gamecontroller = false;
+                self.devices.gc_names.clear();
             }
         }
         // Another pad, or none: its A going away isn't a release.
@@ -678,6 +720,20 @@ fn touched(event: &gilrs::EventType, pad: &gilrs::Gamepad) -> bool {
         E::AxisChanged(axis, value, _) => axis_takes_over(axis, value, z_is_a_stick(pad)),
         E::ButtonChanged(_, value, _) => value > TAKEOVER,
         _ => false,
+    }
+}
+
+/// The glyph family a macOS GameController pad belongs to, from the vendor
+/// name it reports (the framework gives no USB ids).
+#[cfg(target_os = "macos")]
+fn style_of(name: &str) -> GlyphStyle {
+    let name = name.to_ascii_lowercase();
+    if name.contains("sony") || name.contains("playstation") {
+        GlyphStyle::PlayStation
+    } else if name.contains("nintendo") {
+        GlyphStyle::Nintendo
+    } else {
+        GlyphStyle::Xbox
     }
 }
 
