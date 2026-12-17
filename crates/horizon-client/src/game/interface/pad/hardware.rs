@@ -18,8 +18,9 @@ mod hid_layout;
 mod sdl_row;
 mod trigger_effects;
 mod triggers;
-#[cfg(target_os = "macos")]
-mod gamecontroller;
+
+/// How long a connected pad may stay silent before its fallback twin takes over.
+const SILENCE: Duration = Duration::from_secs(2);
 
 /// The controllers gilrs sees and the pads' own outputs.
 #[derive(Default)]
@@ -61,22 +62,19 @@ pub(super) struct Devices {
     routed: Option<Vec<Value>>,
     /// While `PadRouter` has the reader and isn't lending it: vibrations it hasn't played yet.
     routed_rumbles: Vec<gamepad::Pulse>,
-    /// macOS: when the reader opened; a pad's silence is measured from it.
-    #[cfg(target_os = "macos")]
+    /// When the reader opened; a pad's silence is measured from it.
     opened: Option<Instant>,
-    /// macOS: GameController reads a silent pad's input in gilrs' place.
-    #[cfg(target_os = "macos")]
+    /// The fallback backend reads a silent pad's input in gilrs' place.
     gamecontroller: bool,
-    /// macOS: the pads GameController's reader reads, for `pad status`.
-    #[cfg(target_os = "macos")]
+    /// The pads the fallback backend reads, for `pad status`.
     gc_names: Vec<String>,
-    /// macOS: the GC pad names already logged and set as the device, so adoption
+    /// The GC pad names already logged and set as the device, so adoption
     /// logs once and styles the glyphs once per pad.
-    #[cfg(target_os = "macos")]
     gc_heard: Vec<String>,
-    /// macOS: whether GameController's reader played the last poll.
-    #[cfg(target_os = "macos")]
+    /// Whether the fallback backend played the last poll.
     gc_playing: bool,
+    /// The registered fallback pad backend (the platform's GameController reader).
+    fallback: Option<&'static dyn gamepad::fallback::FallbackBackend>,
 }
 
 /// `pad status`'s line for a controller. `uuid` is the id an SDL mapping row starts with, so a
@@ -215,11 +213,8 @@ impl Devices {
             "pad_output": self.xbox_output.as_ref().and_then(|o| o.open()).map(|t| format!("{t:?}")),
             "trigger_effects": self.shown.map(|s| s.triggers),
         });
-        // macOS: the pads GameController's reader reads, for `pad status`.
-        #[cfg(target_os = "macos")]
-        {
-            status["gamecontroller"] = json!(self.gc_names);
-        }
+        // The pads the fallback backend reads, for `pad status`.
+        status["gamecontroller"] = json!(self.gc_names);
         status
     }
 }
@@ -439,10 +434,9 @@ impl Pads {
         }
         self.devices.started = true;
         self.devices.gilrs = open_reader();
-        #[cfg(target_os = "macos")]
-        {
-            self.devices.opened = Some(Instant::now());
-        }
+        self.devices.opened = Some(Instant::now());
+        // The platform's fallback backend, resolved once when the reader opens.
+        self.devices.fallback = gamepad::fallback::backend();
         if let Some(gilrs) = &self.devices.gilrs {
             self.devices
                 .known
@@ -471,14 +465,11 @@ impl Pads {
             self.devices.xbox = false;
             self.devices.dualshock = false;
             self.devices.drop_xbox_output();
-            #[cfg(target_os = "macos")]
-            {
-                self.devices.opened = None;
-                self.devices.gamecontroller = false;
-                self.devices.gc_names.clear();
-                self.devices.gc_heard.clear();
-                self.devices.gc_playing = false;
-            }
+            self.devices.opened = None;
+            self.devices.gamecontroller = false;
+            self.devices.gc_names.clear();
+            self.devices.gc_heard.clear();
+            self.devices.gc_playing = false;
             self.devices.shown = None;
         }
     }
@@ -562,10 +553,10 @@ impl Pads {
                 self.seen.see(&state_of(&gilrs.gamepad(id)));
             }
         }
-        // macOS: a pad gilrs lists but never feeds events to is read through GameController
-        // once its silence runs out; a pad that talks again takes its input back.
-        #[cfg(target_os = "macos")]
-        {
+        // A pad gilrs lists but never feeds events to is read through the registered
+        // fallback backend once its silence runs out; a pad that talks again takes its
+        // input back.
+        if let Some(fallback) = self.devices.fallback {
             if self.devices.active.is_some() {
                 // The pad talking again is the only input this game honours now: the
                 // GameController pad's held buttons and opened menus do not carry over.
@@ -580,34 +571,40 @@ impl Pads {
             let quiet = self
                 .devices
                 .opened
-                .is_some_and(|opened| opened.elapsed() > gamecontroller::SILENCE);
+                .is_some_and(|opened| opened.elapsed() > SILENCE);
             if self.devices.gamecontroller || (quiet && self.devices.active.is_none()) {
-                if let Some((profile, name)) = gamecontroller::poll() {
+                if let Some((state, name)) = fallback.poll() {
                     if !self.devices.gamecontroller {
                         self.devices.gamecontroller = true;
-                        gamecontroller::log_adopted(name.as_deref());
-                        if let Some(name) = name.as_deref() {
+                        fallback.log_adopted(name.as_deref());
+                        if let Some(name) = name.as_deref()
+                        {
                             if !self.devices.gc_heard.contains(&name.to_owned()) {
                                 self.devices.gc_heard.push(name.to_owned());
-                                // Glyphs follow the pad the way a gilrs pad's do.
-                                self.style = style_of(name);
-                                self.device = Some(Device {
-                                    name: name.to_owned(),
-                                    vendor: None,
-                                    product: None,
-                                });
                             }
+                            // Glyphs follow the pad the way a gilrs pad's do, on every adoption.
+                            self.style = style_of(name);
+                            self.device = Some(Device {
+                                name: name.to_owned(),
+                                vendor: None,
+                                product: None,
+                            });
                         }
                     }
                     self.devices.gc_names.clear();
                     if let Some(name) = &name {
                         self.devices.gc_names.push(name.clone());
                     }
-                    let state = gamecontroller::read_state(&profile);
                     keep_peaks(&mut self.peaks, [state.left, state.right]);
                     self.seen.see(&state);
                     self.devices.gc_playing = true;
                     return state;
+                }
+                if std::mem::take(&mut self.devices.gc_playing) {
+                    self.seen = gamepad::Seen::broken();
+                    self.menu.armed = None;
+                    self.radial.cancel();
+                    self.menu.stop_craft();
                 }
                 self.devices.gamecontroller = false;
                 self.devices.gc_names.clear();
@@ -723,9 +720,8 @@ fn touched(event: &gilrs::EventType, pad: &gilrs::Gamepad) -> bool {
     }
 }
 
-/// The glyph family a macOS GameController pad belongs to, from the vendor
-/// name it reports (the framework gives no USB ids).
-#[cfg(target_os = "macos")]
+/// The glyph family a fallback pad belongs to, from the vendor name it
+/// reports (the backend gives no USB ids).
 fn style_of(name: &str) -> GlyphStyle {
     let name = name.to_ascii_lowercase();
     if name.contains("sony") || name.contains("playstation") {
@@ -934,6 +930,9 @@ impl PadRouter {
             pads.devices.gilrs = Some(gilrs);
             pads.devices.started = true;
             pads.devices.active = owner;
+            // The hand-back reopens the reader: the fallback's silence clock
+            // restarts with it, or a GameController-only pad stays ineligible.
+            pads.devices.opened = Some(Instant::now());
         }
     }
 

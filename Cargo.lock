@@ -2454,7 +2454,6 @@ dependencies = [
  "horizon-engine-slots",
  "horizon-friends",
  "horizon-game-discovery",
- "horizon-gamecontroller",
  "horizon-gameplay",
  "horizon-guest-stack",
  "horizon-hooks",
@@ -2770,6 +2769,7 @@ version = "0.1.0"
 dependencies = [
  "horizon-client",
  "horizon-core",
+ "horizon-gamecontroller",
  "horizon-guest-stack",
  "horizon-mod-host",
  "horizon-mod-package",

@@ -9,6 +9,7 @@
 //! framework's read; the read only runs on the main thread.
 
 use horizon_client_input::gamepad::{Button, PadState};
+#[cfg(target_os = "macos")]
 use objc2::rc::autoreleasepool;
 
 /// A pad's GameController input: buttons, sticks and triggers as a [`PadState`].
@@ -39,8 +40,14 @@ pub fn read_state(pad: &GamepadProfile) -> PadState {
     state.triggers = [pad.left_trigger, pad.right_trigger];
     // Sticks rest at 0 and lean to -1..1; a pad that overshoots still reads as a
     // full lean, the way `state_of` clamps gilrs' axes.
-    state.left = [pad.left_stick_x.clamp(-1.0, 1.0), pad.left_stick_y.clamp(-1.0, 1.0)];
-    state.right = [pad.right_stick_x.clamp(-1.0, 1.0), pad.right_stick_y.clamp(-1.0, 1.0)];
+    state.left = [
+        pad.left_stick_x.clamp(-1.0, 1.0),
+        pad.left_stick_y.clamp(-1.0, 1.0),
+    ];
+    state.right = [
+        pad.right_stick_x.clamp(-1.0, 1.0),
+        pad.right_stick_y.clamp(-1.0, 1.0),
+    ];
     state
 }
 
@@ -77,9 +84,9 @@ impl GamepadProfile {
     }
 }
 
+#[cfg(target_os = "macos")]
 /// Read the first attached controller's buttons and axes, or `None` if none reports one.
 /// GameController wants the main thread, which the game's poll is.
-#[allow(deprecated)]
 pub fn poll() -> Option<(GamepadProfile, Option<String>)> {
     let _main_thread = objc2::MainThreadMarker::new()?;
     // SAFETY: every object here is retained through the getter that returned it, and the
@@ -88,24 +95,19 @@ pub fn poll() -> Option<(GamepadProfile, Option<String>)> {
         let controllers = objc2_game_controller::GCController::controllers();
         for index in 0..controllers.count() {
             let controller = controllers.objectAtIndex(index);
-            if !controller.isAttachedToDevice() {
-                continue;
-            }
+            // No isAttachedToDevice() check: it reports closeness to the host device,
+            // not connection, and controllers() already lists connected controllers.
             if let Some(ext) = controller.extendedGamepad() {
                 return Some((read_extended(&ext), describe_at(index)));
-            }
-            // The basic profile is deprecated but still the widest fallback.
-            if let Some(pad) = controller.gamepad() {
-                return Some((read_gamepad(&pad), describe_at(index)));
             }
         }
     }
     None
 }
 
+#[cfg(target_os = "macos")]
 /// One extended gamepad's profile: every button and axis, with the elements GameController
 /// guarantees present (triggers, shoulders, sticks, dpad, face buttons).
-#[allow(deprecated)]
 fn read_extended(pad: &objc2_game_controller::GCExtendedGamepad) -> GamepadProfile {
     // SAFETY: every element is retained through the getter that returned it and is read
     // only while this profile is being built.
@@ -144,41 +146,21 @@ fn read_extended(pad: &objc2_game_controller::GCExtendedGamepad) -> GamepadProfi
     }
 }
 
-/// One basic gamepad's profile: face buttons, dpad and shoulders only (no sticks or triggers).
-/// The whole basic profile is deprecated (Apple wants extendedGamepad), but it is still the
-/// widest fallback, so its getter's deprecation is allowed here.
-#[allow(deprecated)]
-fn read_gamepad(pad: &objc2_game_controller::GCGamepad) -> GamepadProfile {
-    // SAFETY: every element is retained through the getter that returned it.
-    unsafe {
-        GamepadProfile {
-            button_a: pressed(&pad.buttonA()),
-            button_b: pressed(&pad.buttonB()),
-            button_x: pressed(&pad.buttonX()),
-            button_y: pressed(&pad.buttonY()),
-            left_shoulder: pressed(&pad.leftShoulder()),
-            right_shoulder: pressed(&pad.rightShoulder()),
-            dpad_up: pressed(&pad.dpad().up()),
-            dpad_down: pressed(&pad.dpad().down()),
-            dpad_left: pressed(&pad.dpad().left()),
-            dpad_right: pressed(&pad.dpad().right()),
-            ..GamepadProfile::default()
-        }
-    }
-}
-
+#[cfg(target_os = "macos")]
 /// Whether a button element is down.
 fn pressed(button: &objc2_game_controller::GCControllerButtonInput) -> bool {
     // SAFETY: the element is retained by its getter and only read here.
     unsafe { button.isPressed() }
 }
 
+#[cfg(target_os = "macos")]
 /// A button element's analog value, clamped to 0..1.
 fn value(button: &objc2_game_controller::GCControllerButtonInput) -> f32 {
     // SAFETY: the element is retained by its getter and only read here.
     unsafe { button.value().clamp(0.0, 1.0) }
 }
 
+#[cfg(target_os = "macos")]
 /// The one log line when the fallback takes over, naming the controller it reads.
 pub fn log_adopted(name: Option<&str>) {
     match name {
@@ -191,6 +173,7 @@ pub fn log_adopted(name: Option<&str>) {
     }
 }
 
+#[cfg(target_os = "macos")]
 /// One attached controller's vendor name and product category ("Vendor (Category)"),
 /// or `None` if that controller reports no name.
 ///
@@ -215,6 +198,37 @@ fn describe_at(index: usize) -> Option<String> {
                 None => category,
             }
         }))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+/// Non-macOS: the GameController framework is not here, so nothing is polled.
+pub fn poll() -> Option<(GamepadProfile, Option<String>)> {
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+/// Non-macOS: no framework to adopt, so nothing is logged.
+pub fn log_adopted(_name: Option<&str>) {}
+
+/// The GameController backend: the engine's fallback extension point, implemented.
+/// Off macOS the framework is not here, so poll() reports no pad and the fallback stays idle.
+pub struct GameControllerBackend;
+
+impl horizon_client_input::gamepad::fallback::FallbackBackend for GameControllerBackend {
+    fn poll(&self) -> Option<(PadState, Option<String>)> {
+        poll().map(|(profile, name)| (read_state(&profile), name))
+    }
+
+    fn log_adopted(&self, name: Option<&str>) {
+        log_adopted(name)
+    }
+}
+
+/// Registers the GameController fallback with the engine, before the game runs.
+pub fn register() {
+    if let Err(e) = horizon_client_input::gamepad::fallback::register(&GameControllerBackend) {
+        log::warn!("Controller input via GameController did not register: {e}");
     }
 }
 
