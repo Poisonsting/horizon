@@ -1459,6 +1459,7 @@ fn a_saved_no_gravity_comes_back_and_a_thaw_clears_it() {
         food_tick_timer: 0,
         ticks_frozen: 0,
         no_gravity,
+        tick_count: 0,
         invulnerable: false,
         invulnerable_time: 0,
         impulse: Default::default(),

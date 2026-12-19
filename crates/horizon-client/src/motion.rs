@@ -615,8 +615,6 @@ pub struct PlayerMotion {
     pub was_in_powder_snow: bool,
     /// `Entity.DATA_TICKS_FROZEN`.
     pub ticks_frozen: i32,
-    /// `Entity.isNoGravity`: the body never falls (`LivingEntity.getDefaultGravity` reads it).
-    pub no_gravity: bool,
     /// Leather boots on the feet (`PowderSnowBlock.canEntityWalkOnPowderSnow`).
     pub leather_boots: bool,
     /// An armor piece in `#freeze_immune_wearables` (`LivingEntity.canFreeze`).
