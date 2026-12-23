@@ -2551,8 +2551,17 @@ impl Game<'_> {
         let held_keys: HashSet<(i32, i32)> = self.world.chunks.keys().copied().collect();
         if !self.regions_active() {
             self.regions.entities_before_save = None;
-            let census = self.collect_entity_provenance(&held_keys);
-            let chunks = self.entity_chunks(&held_keys, false);
+            let mut keys = held_keys.clone();
+            if terminal {
+                let inventory = self.collect_save_entity_inventory();
+                for e in &inventory {
+                    if e.saveable && !held_keys.contains(&e.chunk) {
+                        keys.insert(e.chunk);
+                    }
+                }
+            }
+            let census = self.collect_entity_provenance(&keys);
+            let chunks = self.entity_chunks(&keys, false);
             if !self.region_write_allowed() {
                 return Err(super::region_saves::RegionAbandoned.into());
             }
