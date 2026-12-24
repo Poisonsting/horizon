@@ -73,6 +73,17 @@ impl Game<'_> {
         let unbalanced = self.block_entity_tick_key.is_some_and(|key| key.unbalanced);
         self.finish_tick_item_writeback(pos, taken, &items, parent, changed);
         self.tick_shapes_end(parent_shapes, unbalanced);
+
+        // Fire block_entity_state_changed hook if the block entity changed state
+        if changed {
+            self.fire_block_entity_state_changed(
+                mod_api::BlockEntityRef::new(self.world.block_entity(pos).id(), pos.0, pos.1, pos.2),
+                [pos.0, pos.1, pos.2],
+                mod_api::LevelRef::new(self.world.level_ref),
+                0, // from_state
+                1, // to_state
+            );
+        }
     }
 
     /// Restore only this tick's original placeholder, with no tick-only effects.
