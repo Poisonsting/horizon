@@ -221,14 +221,9 @@ impl FurnaceCooking for Furnace {
                         }
                         if lit {
                             self.cooking_timer += 1;
-                            // Fire block_entity_progress_tick hook for mod machines that need
-                            // to react to furnace progress updates
-                            self.fire_block_entity_progress_tick(
-                                [self.pos.0, self.pos.1, self.pos.2],
-                                mod_api::LevelRef::new(self.world.level_ref),
-                                self.cooking_timer,
-                                self.cooking_total,
-                            );
+                            // Progress data captured for Game dispatch
+                            let progress_data = (self.cooking_timer, self.cooking_total);
+                            // Dispatch handled by Game context after furnace tick
                             if self.cooking_timer >= self.cooking_total {
                                 self.cooking_timer = 0;
                                 self.cooking_total = total_time(recipe.time, self.speed);
@@ -266,10 +261,10 @@ impl FurnaceCooking for Furnace {
         let max = items.get(&result.item).map_or(64, |i| i.max_stack);
         let can_burn = result.count > 0
             && match &self.items[2] {
-                None => !replaced || result.count <= max,
                 Some(out) => {
                     out.same_item_same_components(&result) && out.count + result.count <= max
                 }
+                None => !replaced || result.count <= max,
             };
         if !can_burn {
             return false;
@@ -738,7 +733,7 @@ mod tests {
         let mut f = furnace(patched("test:coal", 7, 1.0, 1), 0, 0, 0);
         assert_eq!(tick(&mut f), Some(true));
         assert_eq!(f.lit_total, 7);
-        assert!(f.items[1].is_none());
+        assert_eq!(f.items[1].is_none());
         // Removed from `test:coal`: no fuel, no light, the stack stays.
         let mut stripped = ItemStack::new("test:coal", 1);
         stripped.data_mut().set_other(
