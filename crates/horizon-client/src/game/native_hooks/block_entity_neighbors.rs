@@ -29,6 +29,19 @@ impl horizon_world::level::BlockEntityNeighbors for GameLevel<'_> {
     ) {
         if self.native_authoritative {
             self.native_on_neighbor_change(self.dimension, pos, state, neighbor);
+            
+            // Fire block_entity_neighbor_changed hook for mod block entities
+            // that might care about neighbor changes
+            if let Some(mod_entity) = self.world.block_entity(pos).mod_entity() {
+                let old_state = self.world.block(neighbor.0, neighbor.1, neighbor.2);
+                let new_state = self.world.block(neighbor.0, neighbor.1, neighbor.2);
+                self.fire_block_entity_neighbor_changed(
+                    [pos.0, pos.1, pos.2],
+                    mod_api::LevelRef::new(self.world.level_ref),
+                    mod_api::BlockStateRecord::new(old_state.0),
+                    mod_api::BlockStateRecord::new(new_state.0),
+                );
+            }
         }
     }
     fn receives_weak_changes(&self, pos: BlockPos, state: BlockStateId) -> bool {
