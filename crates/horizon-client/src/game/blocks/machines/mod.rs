@@ -218,22 +218,17 @@ impl Iterator for Slots<'_> {
                 let (&first, rest) = s.split_first()?;
                 *s = rest;
                 Some(first)
-            }
+            },
             Slots::Mod(s) => {
                 let (&first, rest) = s.split_first()?;
                 *s = rest;
                 Some(first)
-            }
+            },
         }
     }
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let len = match self {
-            Slots::Range(r) => r.len(),
-            Slots::Slice(s) => s.len(),
-            Slots::Mod(s) => s.len(),
-        };
-        (len, Some(len))
+        (self.len(), Some(self.len()))
     }
 }
 impl ExactSizeIterator for Slots<'_> {}
@@ -1470,14 +1465,14 @@ impl Game<'_> {
         // to allow mods to react to hopper extraction/insertion attempts
         self.fire_block_entity_item_extract_request(
             [pos.0, pos.1, pos.2],
-            mod_api::LevelRef::new(self.world.level_ref),
-            mod_api::ItemResource::new("minecraft:unknown".to_string(), 1),
+            mod_api::LevelRef::new(self.world.game_time as u32, self.dim.id()),
+            mod_api::ItemStack::new(mod_api::__private::item_key("minecraft:stone").unwrap(), 1).unwrap(),
         );
         
         self.fire_block_entity_item_insert_request(
             [pos.0, pos.1, pos.2],
-            mod_api::LevelRef::new(self.world.level_ref),
-            mod_api::ItemResource::new("minecraft:unknown".to_string(), 1),
+            mod_api::LevelRef::new(self.world.game_time as u32, self.dim.id()),
+            mod_api::ItemStack::new(mod_api::__private::item_key("minecraft:dirt").unwrap(), 1).unwrap(),
         );
         
         self.native_prepare_hopper_transfer([pos.0, pos.1, pos.2]);
@@ -1571,7 +1566,7 @@ impl Game<'_> {
             }
         }
     }
-    /// `tryMoveItems(…, () -> addItem(hopper, itemEntity))`; true when the
+    /// `tryMoveItems(?, () -> addItem(hopper, itemEntity))`; true when the
     /// item entity was taken whole.
     fn hopper_take_item(&mut self, pos: Pos, i: usize) -> bool {
         if self
