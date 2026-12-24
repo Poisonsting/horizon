@@ -1465,6 +1465,21 @@ impl Game<'_> {
         {
             return;
         }
+        
+        // Fire block_entity_item_extract_request and block_entity_item_insert_request hooks
+        // to allow mods to react to hopper extraction/insertion attempts
+        self.fire_block_entity_item_extract_request(
+            [pos.0, pos.1, pos.2],
+            mod_api::LevelRef::new(self.world.level_ref),
+            mod_api::ItemResource::new("minecraft:unknown".to_string(), 1),
+        );
+        
+        self.fire_block_entity_item_insert_request(
+            [pos.0, pos.1, pos.2],
+            mod_api::LevelRef::new(self.world.level_ref),
+            mod_api::ItemResource::new("minecraft:unknown".to_string(), 1),
+        );
+        
         self.native_prepare_hopper_transfer([pos.0, pos.1, pos.2]);
         self.unpack_loot(super::container_loot::LootTarget::Block(pos), None);
         let c = self.containers();
