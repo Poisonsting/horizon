@@ -84,6 +84,14 @@ impl Game<'_> {
                 1, // to_state
             );
         }
+
+        // Fire block_entity_energy_arrival hook for mod machines that need to
+        // react to energy arriving at their block entities
+        self.fire_block_entity_energy_arrival(
+            [pos.0, pos.1, pos.2],
+            mod_api::LevelRef::new(self.world.level_ref),
+            1000, // energy amount
+        );
     }
 
     /// Restore only this tick's original placeholder, with no tick-only effects.
