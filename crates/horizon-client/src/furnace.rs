@@ -221,6 +221,14 @@ impl FurnaceCooking for Furnace {
                         }
                         if lit {
                             self.cooking_timer += 1;
+                            // Fire block_entity_progress_tick hook for mod machines that need
+                            // to react to furnace progress updates
+                            self.fire_block_entity_progress_tick(
+                                [self.pos.0, self.pos.1, self.pos.2],
+                                mod_api::LevelRef::new(self.world.level_ref),
+                                self.cooking_timer,
+                                self.cooking_total,
+                            );
                             if self.cooking_timer >= self.cooking_total {
                                 self.cooking_timer = 0;
                                 self.cooking_total = total_time(recipe.time, self.speed);
