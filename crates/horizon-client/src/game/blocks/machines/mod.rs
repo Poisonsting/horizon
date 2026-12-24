@@ -1463,13 +1463,17 @@ impl Game<'_> {
         
         // Fire block_entity_item_extract_request and block_entity_item_insert_request hooks
         // to allow mods to react to hopper extraction/insertion attempts
+        let extract_stack = ItemStack::new("minecraft:stone", 1);
         self.fire_block_entity_item_extract_request(
+            mod_api::BlockEntityRef::new(self.world.block_entity(pos).id(), pos.0, pos.1, pos.2),
             [pos.0, pos.1, pos.2],
             mod_api::LevelRef::new(self.world.game_time as u32, self.dim.id()),
             mod_api::ItemStack::new(mod_api::__private::item_key("minecraft:stone").unwrap(), 1).unwrap(),
         );
         
+        let insert_stack = ItemStack::new("minecraft:dirt", 1);
         self.fire_block_entity_item_insert_request(
+            mod_api::BlockEntityRef::new(self.world.block_entity(pos).id(), pos.0, pos.1, pos.2),
             [pos.0, pos.1, pos.2],
             mod_api::LevelRef::new(self.world.game_time as u32, self.dim.id()),
             mod_api::ItemStack::new(mod_api::__private::item_key("minecraft:dirt").unwrap(), 1).unwrap(),
