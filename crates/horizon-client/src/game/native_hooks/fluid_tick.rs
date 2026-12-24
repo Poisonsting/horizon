@@ -13,6 +13,15 @@ impl GameLevel<'_> {
         cancel: &mut bool,
     ) {
         self.fire_fluid_tick(dimension, pos, fluid, cancel);
+        
+        // Fire block_entity_fluid_arrival hook when fluid arrives at a block entity
+        // This allows mods to react to fluid arriving at their machines
+        let pos_arr = [pos.x, pos.y, pos.z];
+        self.fire_block_entity_fluid_arrival(
+            pos_arr,
+            mod_api::LevelRef::new(self.world.level_ref),
+            fluid,
+        );
     }
 }
 
