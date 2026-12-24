@@ -33,13 +33,25 @@ impl horizon_world::level::BlockEntityNeighbors for GameLevel<'_> {
             // Fire block_entity_neighbor_changed hook for mod block entities
             // that might care about neighbor changes
             if let Some(mod_entity) = self.world.block_entity(pos).mod_entity() {
-                let old_state = self.world.block(neighbor.0, neighbor.1, neighbor.2);
-                let new_state = self.world.block(neighbor.0, neighbor.1, neighbor.2);
+                let old_state = self.world.block(neighbor.x, neighbor.y, neighbor.z).0;
+                let new_state = self.world.block(neighbor.x, neighbor.y, neighbor.z).0;
+                let level_ref = self.native_level_here().unwrap();
+                
+                // Build proper BlockStateRecord from engine state IDs
+                let old_record = mod_api::BlockStateRecord::new(
+                    mod_api::BlockKey::new(self.world.block(pos).0.to_string(), 0),
+                    old_state as u16
+                );
+                let new_record = mod_api::BlockStateRecord::new(
+                    mod_api::BlockKey::new(self.world.block(pos).0.to_string(), 0),
+                    new_state as u16
+                );
+                
                 self.fire_block_entity_neighbor_changed(
-                    [pos.0, pos.1, pos.2],
-                    mod_api::LevelRef::new(self.world.level_ref),
-                    mod_api::BlockStateRecord::new(old_state.0),
-                    mod_api::BlockStateRecord::new(new_state.0),
+                    mod_api::BlockEntityRef::new(mod_entity.id(), pos.x, pos.y, pos.z),
+                    level_ref,
+                    old_record,
+                    new_record,
                 );
             }
         }
