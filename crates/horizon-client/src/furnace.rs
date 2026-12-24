@@ -221,9 +221,6 @@ impl FurnaceCooking for Furnace {
                         }
                         if lit {
                             self.cooking_timer += 1;
-                            // Progress data captured for Game dispatch
-                            let progress_data = (self.cooking_timer, self.cooking_total);
-                            // Dispatch handled by Game context after furnace tick
                             if self.cooking_timer >= self.cooking_total {
                                 self.cooking_timer = 0;
                                 self.cooking_total = total_time(recipe.time, self.speed);
