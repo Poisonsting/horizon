@@ -9,12 +9,13 @@ pub trait Hooks {
         side = "server",
         contract = "listen",
         scope = "block",
-        key = "pos",
+        key = "block_state",
         neoforge = "none (vanilla Block has no signal change event; NeoForge adds no extension)"
     )]
     fn block_signal_changed(
-        pos: [i32; 3],
+        block_state: BlockState,
         level: LevelRef,
+        pos: [i32; 3],
         old_signal: u8,
         new_signal: u8,
     );
