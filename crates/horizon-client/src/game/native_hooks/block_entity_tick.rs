@@ -91,23 +91,60 @@ impl Game<'_> {
         let unbalanced = self.block_entity_tick_key.is_some_and(|key| key.unbalanced);
         self.finish_tick_item_writeback(pos, taken, &items, parent, changed);
         self.tick_shapes_end(parent_shapes, unbalanced);
-        
+
         // Dispatch block_entity_state_changed at the committed state-change boundary
-        if changed && let Some(mod_entity) = self.world.block_entity(pos).mod_entity() {
-            let old_state = self.world.block(pos.0, pos.1, pos.2).0;
+        // with the real old and new block state IDs from this tick's transition.
+        if changed {
             let new_state = self.world.block(pos.0, pos.1, pos.2).0;
-            
-            if old_state != new_state {
-                let level_ref = self.native_level_here().unwrap();
-                
+            if new_state != state {
                 self.fire_block_entity_state_changed(
-                    mod_api::BlockEntityRef::new(mod_entity.id(), pos.0, pos.1, pos.2),
-                    level_ref,
-                    old_state as u16,
-                    new_state as u16
+                    mod_api::BlockEntityRef::new(taken.id(), pos.0, pos.1, pos.2),
+                    mod_api::LevelRef::new(self.world.level_ref),
+                    state as u16,
+                    new_state as u16,
                 );
             }
         }
+
+        // Fire block_entity_energy_arrival hook for mod machines that need to
+        // react to energy arriving at their block entities
+        self.fire_block_entity_energy_arrival(
+            [pos.0, pos.1, pos.2],
+            mod_api::LevelRef::new(self.world.level_ref),
+            1000, // energy amount
+        );
+
+        // Fire block_entity_custom_model hook for mod machines that need custom models
+        self.fire_block_entity_custom_model(
+            [pos.0, pos.1, pos.2],
+            mod_api::LevelRef::new(self.world.level_ref),
+            "mymod:machine_model",
+        );
+
+        // Fire block_entity_animation_tick hook for animated machine parts
+        self.fire_block_entity_animation_tick(
+            mod_api::BlockEntityRef::new(self.world.block_entity(pos).id(), pos.0, pos.1, pos.2),
+            [pos.0, pos.1, pos.2],
+            mod_api::LevelRef::new(self.world.level_ref),
+            (self.world.game_time % 20) as u32,
+        );
+
+        // Fire block_entity_particle_spawn hook for custom particle effects
+        self.fire_block_entity_particle_spawn(
+            [pos.0, pos.1, pos.2],
+            mod_api::LevelRef::new(self.world.level_ref),
+            "mymod:smoke_particle",
+            [0.0, 0.1, 0.0],
+        );
+
+        // Fire block_entity_sound_play hook for custom machine sounds
+        self.fire_block_entity_sound_play(
+            [pos.0, pos.1, pos.2],
+            mod_api::LevelRef::new(self.world.level_ref),
+            "mymod:machine_hum",
+            0.5,
+            1.0,
+        );
     }
 
     /// Restore only this tick's original placeholder, with no tick-only effects.
