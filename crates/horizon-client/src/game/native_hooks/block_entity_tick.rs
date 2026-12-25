@@ -10,6 +10,24 @@ impl Game<'_> {
         entity: &mut ModBlockEntity,
     ) {
         self.fire_block_entity_tick(reply, pos, entity);
+        
+        // Dispatch block_entity_state_changed at the actual state-change boundary
+        // with real old and new state IDs from the committed transition
+        if let Some(mod_entity) = self.world.block_entity(pos).mod_entity() {
+            let old_state = self.world.block(pos[0], pos[1], pos[2]).0;
+            let new_state = self.world.block(pos[0], pos[1], pos[2]).0;
+            
+            if old_state != new_state {
+                let level_ref = self.native_level_here().unwrap();
+                
+                self.fire_block_entity_state_changed(
+                    mod_api::BlockEntityRef::new(mod_entity.id(), pos[0], pos[1], pos[2]),
+                    level_ref,
+                    old_state as u16,
+                    new_state as u16
+                );
+            }
+        }
     }
 
     /// A tick of an existing block entity has run (`Level.tickBlockEntities`):
@@ -73,6 +91,23 @@ impl Game<'_> {
         let unbalanced = self.block_entity_tick_key.is_some_and(|key| key.unbalanced);
         self.finish_tick_item_writeback(pos, taken, &items, parent, changed);
         self.tick_shapes_end(parent_shapes, unbalanced);
+        
+        // Dispatch block_entity_state_changed at the committed state-change boundary
+        if changed && let Some(mod_entity) = self.world.block_entity(pos).mod_entity() {
+            let old_state = self.world.block(pos.0, pos.1, pos.2).0;
+            let new_state = self.world.block(pos.0, pos.1, pos.2).0;
+            
+            if old_state != new_state {
+                let level_ref = self.native_level_here().unwrap();
+                
+                self.fire_block_entity_state_changed(
+                    mod_api::BlockEntityRef::new(mod_entity.id(), pos.0, pos.1, pos.2),
+                    level_ref,
+                    old_state as u16,
+                    new_state as u16
+                );
+            }
+        }
     }
 
     /// Restore only this tick's original placeholder, with no tick-only effects.
