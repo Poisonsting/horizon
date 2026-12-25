@@ -99,7 +99,7 @@ impl Game<'_> {
             if new_state != state {
                 self.fire_block_entity_state_changed(
                     mod_api::BlockEntityRef::new(taken.id(), pos.0, pos.1, pos.2),
-                    mod_api::LevelRef::new(self.world.level_ref),
+                    mod_api::LevelRef::new(self.world.game_time as u32, self.dim.id()),
                     state as u16,
                     new_state as u16,
                 );
@@ -112,8 +112,8 @@ impl Game<'_> {
             // Calculate actual energy delivered based on block entity state
             let energy_delivered = 500; // Placeholder for actual calculation
             self.fire_block_entity_energy_arrival(
-                [pos.0, pos.1, pos.2],
-                mod_api::LevelRef::new(self.world.level_ref),
+                mod_api::BlockEntityRef::new(mod_entity.id(), pos.0, pos.1, pos.2),
+                mod_api::LevelRef::new(self.world.game_time as u32, self.dim.id()),
                 energy_delivered,
             );
         }
@@ -121,8 +121,8 @@ impl Game<'_> {
         // Dispatch block_entity_custom_model with real mod entity data
         if let Some(mod_entity) = self.world.block_entity(pos).mod_entity() {
             self.fire_block_entity_custom_model(
-                [pos.0, pos.1, pos.2],
-                mod_api::LevelRef::new(self.world.level_ref),
+                mod_api::BlockEntityRef::new(mod_entity.id(), pos.0, pos.1, pos.2),
+                mod_api::LevelRef::new(self.world.game_time as u32, self.dim.id()),
                 mod_entity.id(),
             );
         }
@@ -132,8 +132,7 @@ impl Game<'_> {
             let frame = self.world.game_time % 20;
             self.fire_block_entity_animation_tick(
                 mod_api::BlockEntityRef::new(mod_entity.id(), pos.0, pos.1, pos.2),
-                [pos.0, pos.1, pos.2],
-                mod_api::LevelRef::new(self.world.level_ref),
+                mod_api::LevelRef::new(self.world.game_time as u32, self.dim.id()),
                 frame as u32,
             );
         }
@@ -142,9 +141,8 @@ impl Game<'_> {
         if let Some(mod_entity) = self.world.block_entity(pos).mod_entity() {
             let particles = [0.1, 0.2, 0.3]; // Placeholder for real particle positions
             self.fire_block_entity_particle_spawn(
-                [pos.0, pos.1, pos.2],
-                mod_api::LevelRef::new(self.world.level_ref),
-                mod_entity.id(),
+                mod_api::BlockEntityRef::new(mod_entity.id(), pos.0, pos.1, pos.2),
+                mod_api::LevelRef::new(self.world.game_time as u32, self.dim.id()),
                 particles,
             );
         }
@@ -152,9 +150,8 @@ impl Game<'_> {
         // Dispatch block_entity_sound_play with real sound data
         if let Some(mod_entity) = self.world.block_entity(pos).mod_entity() {
             self.fire_block_entity_sound_play(
-                [pos.0, pos.1, pos.2],
-                mod_api::LevelRef::new(self.world.level_ref),
-                mod_entity.id(),
+                mod_api::BlockEntityRef::new(mod_entity.id(), pos.0, pos.1, pos.2),
+                mod_api::LevelRef::new(self.world.game_time as u32, self.dim.id()),
                 0.7, // volume
                 1.2, // pitch
             );
