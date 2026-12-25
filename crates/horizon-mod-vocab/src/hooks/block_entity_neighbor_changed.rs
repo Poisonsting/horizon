@@ -9,12 +9,13 @@ pub trait Hooks {
         side = "server",
         contract = "listen",
         scope = "block_entity",
-        key = "pos",
+        key = "block_entity_ref",
         neoforge = "none (vanilla Level has no neighbor change event for block entities; NeoForge adds no extension)"
     )]
     fn block_entity_neighbor_changed(
-        pos: [i32; 3],
+        block_entity_ref: BlockEntityRef,
         level: LevelRef,
+        pos: [i32; 3],
         old_state: BlockStateRecord,
         new_state: BlockStateRecord,
     );
