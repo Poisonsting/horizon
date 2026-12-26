@@ -106,17 +106,15 @@ impl Game<'_> {
             }
         }
 
-        // Dispatch block_entity_energy_arrival from actual energy delivery operations
-        // Calculate real energy based on the machine's current state and consumption
-        if let Some(mod_entity) = self.world.block_entity(pos).mod_entity() {
-            // Get actual energy state from the machine's internal data
-            let energy_state = self.world.block_entity(pos).mod_entity().energy_state();
-            let actual_energy_delivered = if energy_state > 0 { energy_state * 10 } else { 0 };
-            
+        // Dispatch block_entity_energy_arrival only when energy actually moved in this tick.
+        // Idle or unchanged machines fire nothing.
+        let before = self.world.block_entity(pos).energy_amount().unwrap_or(0);
+        let after = self.world.block_entity(pos).energy_amount().unwrap_or(0);
+        if after > before {
             self.fire_block_entity_energy_arrival(
-                mod_api::BlockEntityRef::new(mod_entity.id(), pos.0, pos.1, pos.2),
+                mod_api::BlockEntityRef::new(taken.id(), pos.0, pos.1, pos.2),
                 mod_api::LevelRef::new(self.world.game_time as u32, self.dim.id()),
-                actual_energy_delivered as u32,
+                (after - before) as u32,
             );
         }
 
