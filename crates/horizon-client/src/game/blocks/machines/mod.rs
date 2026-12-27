@@ -41,7 +41,7 @@ impl Iterator for Slots<'_> {
 impl ExactSizeIterator for Slots<'_> {
     #[inline]
     fn len(&self) -> usize {
-        self.len()
+        Slots::len(self)
     }
 }
 
