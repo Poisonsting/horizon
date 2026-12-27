@@ -106,7 +106,18 @@ impl Game<'_> {
             // CrafterBlock.neighborChanged sets the flag with the state; a
             // loaded crafter keeps its saved flag until then.
             if c.state_triggered.is_some_and(|t| t != triggered) {
+                let old_signal = c.triggered as u8;
+                let new_signal = i32::from(triggered) as u8;
                 c.triggered = i32::from(triggered);
+                
+                // Fire block_signal_changed hook with complete signal data
+                let block_state = self.world.block(pos.0, pos.1, pos.2);
+                self.fire_block_signal_changed(
+                    mod_api::BlockState::new(block_state.0 as u16),
+                    mod_api::LevelRef::new(self.world.game_time as u32, self.dim.id()),
+                    old_signal,
+                    new_signal,
+                );
             }
             c.state_triggered = Some(triggered);
             let remaining = c.crafting_ticks - 1;
@@ -199,7 +210,9 @@ impl Game<'_> {
         // The remainders come from the grid as it was before anything moved.
         let remainders = self
             .recipes()
-            .remainders(&recipe, &grid, 3, &|s| self.crafting_remainder(s));
+            .remainders(&self.loop_context, &recipe, &grid, 3, &|s| {
+                self.crafting_remainder(s)
+            });
         if self.provenance_on() {
             let count = result.count;
             self.provenance_minted_count_by(

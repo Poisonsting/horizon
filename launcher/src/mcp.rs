@@ -86,6 +86,18 @@ fn server_command_needs_confirm(args: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// The one console line `server_command` may send, without its leading `/`. A CR or LF in it
+/// would run further commands the player's confirm never named (each line sent to the
+/// console is a command of its own), and a NUL never belongs in one: refuse all three
+/// before anything is sent.
+fn server_command_line(args: &Value) -> Result<String, String> {
+    let command = arg_str(args, "command").ok_or("command is required")?;
+    if command.contains(['\r', '\n', '\0']) {
+        return Err("command must be a single line (no CR, LF or NUL)".into());
+    }
+    Ok(command.trim_start_matches('/').to_string())
+}
+
 /// `play`'s extra game arguments go to the game as they are: `--server HOST`, `--session-file
 /// PATH` (read, then deleted), `--smoke-report PATH` (written on exit), `--control-socket PATH`.
 /// Like `game-args`, they need the player's yes; `play` without them stays free.
@@ -117,7 +129,7 @@ impl Session {
                 }
                 let instance = instances::for_launch(arg_str(args, "instance"))?;
                 let tag = instance.resolve_version(arg_str(args, "version"))?;
-                let mut cmd = backend::client(&tag)?;
+                let (mut cmd, recheck) = backend::client_leaving_unsaved(&tag, None)?;
                 instances::apply(&mut cmd, &instance)?;
                 cmd.args(game_tools::control_args());
                 if let Some(world) = arg_str(args, "world") {
@@ -147,6 +159,13 @@ impl Session {
                 )
                 .map_err(|error| error.to_string())?;
                 let client = Logged::start(Job::Client, cmd)?;
+                // The game started on a kept ownership answer: ask again beside it, as CLI
+                // Play does (`attached_with_recheck`), so a "no" blocks the next Play.
+                if let Some(uuid) = recheck {
+                    std::thread::spawn(move || {
+                        let _ = account::session::recheck_with_progress(&uuid, &|_| {});
+                    });
+                }
                 // Started once its control socket answers, as horizon-ctl launch waits.
                 let deadline = std::time::Instant::now() + Duration::from_secs(120);
                 while !game_tools::listening() {
@@ -166,8 +185,13 @@ impl Session {
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 self.client = Some(client);
+                let held = arg_str(args, "version")
+                    .is_none()
+                    .then(|| horizon_launcher::held_update::start_line(&instance))
+                    .flatten()
+                    .map_or_else(String::new, |line| format!("\n{line}"));
                 Ok(format!(
-                    "Started the {tag} client. The game_* tools play it; game_wait_ready waits until the world is ready."
+                    "Started the {tag} client. The game_* tools play it; game_wait_ready waits until the world is ready.{held}"
                 ))
             }
             "server" => {
@@ -204,12 +228,12 @@ impl Session {
             }
             "server_command" => {
                 server_command_needs_confirm(args)?;
+                let command = server_command_line(args)?;
                 let server = self.running_server()?;
-                let before = server.log.lock().unwrap().len();
-                let command = arg_str(args, "command").ok_or("command is required")?;
-                server.running.send(command.trim_start_matches('/'));
+                let before = server.log.lock().unwrap_or_else(|e| e.into_inner()).len();
+                server.running.send(&command);
                 std::thread::sleep(Duration::from_millis(700));
-                let log = server.log.lock().unwrap();
+                let log = server.log.lock().unwrap_or_else(|e| e.into_inner());
                 let reply: Vec<_> = log.iter().skip(before.min(log.len())).cloned().collect();
                 Ok(if reply.is_empty() {
                     "(no output yet)".into()
@@ -259,7 +283,7 @@ impl Session {
                     "sign_in_configured": account::client_id().is_some(),
                     // Sign-ins outlast the launcher: in the keychain, or in the secrets file
                     // where it refused them (`secrets_file`: the file holds a sign-in).
-                    "keychain": account::store().persistent(),
+                    "keychain": account::no_keychain(&accounts.accounts).is_none(),
                     "secrets_file": account::in_secrets_file(),
                     // Play needs an account that owns the game (the owner gate).
                     "owner": accounts.has_owner(account::store()),
@@ -361,6 +385,11 @@ impl Session {
                 let (text, error) = match self.call(name, &args) {
                     Ok(text) => (text, false),
                     Err(e) => (e, true),
+                };
+                let text = match name {
+                    // It renews sign-ins: one that wasn't kept is said with the answer.
+                    "play" => account::with_unsaved(Some(text)).unwrap_or_default(),
+                    _ => text,
                 };
                 let mut result =
                     json!({ "content": [{ "type": "text", "text": text }], "isError": error });
@@ -464,6 +493,45 @@ mod tests {
         assert_eq!(
             tool["inputSchema"]["properties"]["confirm"]["type"],
             "boolean"
+        );
+    }
+
+    #[test]
+    fn server_command_refuses_line_breaks_before_sending_anything() {
+        // Each line written to the server console is a command of its own: one confirmed
+        // call must not smuggle in a second one after a CR or LF, nor carry a NUL.
+        for bad in ["list\nstop", "list\rstop", "list\0stop", "/say hi\nop Eve"] {
+            let args = json!({ "command": bad, "confirm": true });
+            assert!(
+                server_command_line(&args)
+                    .unwrap_err()
+                    .contains("single line"),
+                "{bad:?}"
+            );
+        }
+        // The refusal reaches the caller (and no server is touched) even with confirm given:
+        // validation runs before the running server is looked up, let alone sent to.
+        let mut session = Session {
+            server: None,
+            client: None,
+            sign_in: None,
+            game: None,
+        };
+        let err = session
+            .call(
+                "server_command",
+                &json!({ "command": "list\nstop", "confirm": true }),
+            )
+            .unwrap_err();
+        assert!(err.contains("single line"), "{err}");
+        // One ordinary line still goes, with the leading `/` stripped as before.
+        assert_eq!(
+            server_command_line(&json!({ "command": "/say hello", "confirm": true })).unwrap(),
+            "say hello"
+        );
+        assert_eq!(
+            server_command_line(&json!({ "command": "list", "confirm": true })).unwrap(),
+            "list"
         );
     }
 

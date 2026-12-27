@@ -12,6 +12,7 @@ mod dispatch;
 
 use dispatch::{args, args_os};
 
+mod advancement_predicate_probe;
 mod allay_interaction_fixture;
 mod ambient_fixture;
 mod arrow_probe;
@@ -73,6 +74,8 @@ mod interaction_input_fixture;
 mod lan_probe;
 mod late_entity_pair_fixture;
 mod lava_cauldron_item_fixture;
+mod legacy_owner_cache_fixture;
+mod level_raining_fixture;
 mod light_parity;
 mod lore_tooltip_fixture;
 mod marker_particles_probe;
@@ -92,6 +95,7 @@ mod pick_block_data_fixture;
 mod place_recipe_fixture;
 mod player_sync_fixture;
 mod portal_tickets_fixture;
+mod profiler_chart_probe;
 mod raid_fixture;
 mod random_tick_sections_probe;
 mod recipe_book_fixture;
@@ -103,19 +107,23 @@ mod scene_collision_probe;
 mod scene_motion_probe;
 mod scoreboard_fixture;
 mod screen_layout_fixture;
+mod search_tooltip_fixture;
 mod section_mesh_fixture;
 mod server_files_probe;
 mod sheep_dye_fixture;
 mod shulker_bullet_probe;
 mod situational_music_fixture;
+mod skin_debug_override_fixture;
 mod skin_image_fixture;
 mod sound_engine_fixture;
 mod sound_event_fixture;
+mod spawn_chunk_order_fixture;
 mod spawn_rules_fixture;
 mod sprint_probe;
 mod squid_client_probe;
 mod stack_foil_fixture;
 mod stack_mining_probe;
+mod stand_effects_fixture;
 mod storage_menu_fixture;
 mod subtitle_fixture;
 mod tab_list_fixture;
@@ -131,10 +139,12 @@ mod trident_probe;
 mod vehicle_container_fixture;
 mod weather_fixture;
 mod world_border_render_fixture;
+mod world_creation_lifecycle_fixture;
 mod world_options_fixture;
 mod zombie_cure_sound_probe;
 
 probes! {
+    advancement_predicate_probe,
     ambient_fixture,
     arrow_probe,
     audio_attributes_fixture,
@@ -153,6 +163,7 @@ probes! {
     squid_client_probe,
     creative_mining_probe,
     stack_mining_probe,
+    stand_effects_fixture,
     cushion_placement_probe,
     cauldron_fixture,
     lava_cauldron_item_fixture,
@@ -212,6 +223,7 @@ probes! {
     place_recipe_fixture,
     player_sync_fixture,
     portal_tickets_fixture,
+    profiler_chart_probe,
     raid_fixture,
     random_tick_sections_probe,
     recipe_book_fixture,
@@ -222,18 +234,22 @@ probes! {
     scene_collision_probe,
     scene_motion_probe,
     scoreboard_fixture,
+    search_tooltip_fixture,
     screen_layout_fixture,
     section_mesh_fixture,
     server_files_probe,
     situational_music_fixture,
+    skin_debug_override_fixture,
     skin_image_fixture,
     late_entity_pair_fixture,
+    legacy_owner_cache_fixture,
     sheep_dye_fixture,
     shulker_bullet_probe,
     allay_interaction_fixture,
     entity_sound_packet_fixture,
     sound_engine_fixture,
     sound_event_fixture,
+    spawn_chunk_order_fixture,
     spawn_rules_fixture,
     sprint_probe,
     storage_menu_fixture,
@@ -252,6 +268,8 @@ probes! {
     stack_foil_fixture,
     vehicle_container_fixture,
     weather_fixture,
+    level_raining_fixture,
     world_border_render_fixture,
+    world_creation_lifecycle_fixture,
     world_options_fixture,
 }

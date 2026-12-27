@@ -59,8 +59,13 @@ impl LootData {
         context: ContainerLootContext<'_>,
     ) -> Option<Vec<LootStack>> {
         let json = self.tables.get(table)?;
+        // Vanilla's CHEST set: ORIGIN is the container, THIS_ENTITY the
+        // opener. A location check therefore reads the place's origin,
+        // never the opening player's position.
+        let origin = context.place.and_then(|place| place.origin);
         let entity = context.entity.map(|this| EntityLootParams {
             this: this.clone(),
+            origin,
             ..Default::default()
         });
         let mut c = Context {
@@ -73,15 +78,19 @@ impl LootData {
             open_water: None,
             entity: entity.as_ref(),
             enchanted_level: None,
+            origin,
+            enchant_level: 0,
+            thrown: false,
         };
         let mut items = Vec::new();
+        let mut roll = || {
+            c.table_raw(table, json, &mut |c, stack| c.data.split(stack, &mut items));
+            c.finish_root(Some(table), &mut items);
+        };
         match context.place {
-            Some(place) => with_native_loot_place(place.clone(), || {
-                c.table_raw(table, json, &mut |c, stack| c.data.split(stack, &mut items))
-            }),
-            None => c.table_raw(table, json, &mut |c, stack| c.data.split(stack, &mut items)),
+            Some(place) => with_native_loot_place(place.clone(), roll),
+            None => roll(),
         }
-        c.query.finish(Some(table));
         *random = c.random;
         Some(items)
     }

@@ -2,29 +2,32 @@
 use super::{Dim, Game, GameLevel, lan::LanHost};
 use horizon_client::{
     items::{ItemStack, Items},
-    lan::provenance::{ProvenanceHost, dimension_id, player_actor},
+    lan::provenance::{SharedLedger, dimension_id, player_actor},
 };
 use horizon_core::provenance::{Actor, Location, MintSource, Minted, StackId};
 
-#[derive(Clone, Copy)]
 pub(super) struct MintHost<'a> {
-    host: &'a ProvenanceHost,
+    // The server's one host, shared with its regions: locked per mint, never held across
+    // the caller's work (a loot roll mints slot by slot).
+    host: SharedLedger,
     tick: u64,
     dim: u32,
+    _borrow: std::marker::PhantomData<&'a ()>,
 }
 
 impl<'a> MintHost<'a> {
     pub(super) fn new(lan: Option<&'a LanHost>, dim: Dim) -> Option<Self> {
         let hub = &lan?.hub;
         Some(Self {
-            host: hub.provenance_host()?,
+            host: hub.provenance_shared()?,
             tick: hub.ticks,
             dim: dimension_id(dim.id()),
+            _borrow: std::marker::PhantomData,
         })
     }
 
     pub(super) fn prepare(
-        self,
+        &self,
         items: &Items,
         stack: &mut ItemStack,
         source: MintSource,
@@ -42,11 +45,12 @@ impl<'a> MintHost<'a> {
             at,
         };
         self.host
+            .lock()?
             .prepare_mint(stack, stack.max_stack_size(items), event, count.is_none())
     }
 
     fn send(
-        self,
+        &self,
         items: &Items,
         stack: &mut ItemStack,
         source: MintSource,
@@ -54,12 +58,14 @@ impl<'a> MintHost<'a> {
         at: Location,
         count: Option<u32>,
     ) {
-        if let Some(event) = self.prepare(items, stack, source, actor, at, count) {
-            self.host.report_mint(&event);
+        if let Some(event) = self.prepare(items, stack, source, actor, at, count)
+            && let Some(host) = self.host.lock()
+        {
+            host.report_mint(&event);
         }
     }
 
-    pub(super) fn block(self, pos: [i32; 3], slot: u16) -> Location {
+    pub(super) fn block(&self, pos: [i32; 3], slot: u16) -> Location {
         Location::Block {
             dim: self.dim,
             pos,
@@ -68,7 +74,7 @@ impl<'a> MintHost<'a> {
     }
 
     pub(super) fn furnace_result(
-        self,
+        &self,
         items: &Items,
         stack: &mut ItemStack,
         pos: [i32; 3],
@@ -86,7 +92,7 @@ impl<'a> MintHost<'a> {
     }
 
     pub(super) fn loot_stack(
-        self,
+        &self,
         items: &Items,
         stack: &mut ItemStack,
         actor: Actor,
@@ -104,7 +110,7 @@ impl<'a> MintHost<'a> {
     }
 
     pub(super) fn loot_slots(
-        self,
+        &self,
         items: &Items,
         slots: &mut [Option<ItemStack>],
         actor: Actor,
@@ -183,11 +189,31 @@ impl Game<'_> {
             );
         }
     }
+
+    /// A stack split off an existing stack keeps the source stack's ID in its
+    /// old holder; give the split part a fresh reserved ID so a census cannot
+    /// see the same ID at two locations.
+    pub(super) fn provenance_rekey_copy(&mut self, stack: &mut ItemStack) {
+        if !self.provenance_on() {
+            return;
+        }
+        let max = |stack: &ItemStack| stack.max_stack_size(world_items!(self));
+        let Some(mut host) = self
+            .lan
+            .as_mut()
+            .and_then(|lan| lan.hub.provenance_host_mut())
+        else {
+            return;
+        };
+        let mut view = host.hygiene_and_collect(&max);
+        view.rekey_copies();
+        view.stack(Location::Entity { uuid: 0, slot: 0 }, stack);
+    }
 }
 
 impl GameLevel<'_> {
     pub(super) fn provenance_loot_slots(&self, slots: &mut [Option<ItemStack>], pos: [i32; 3]) {
-        if let Some(mint) = self.provenance_mint {
+        if let Some(mint) = &self.provenance_mint {
             mint.loot_slots(self.items, slots, Actor::Server, pos);
         }
     }
