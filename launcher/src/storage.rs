@@ -1,7 +1,7 @@
 //! Disposable launcher storage. Player-owned files are never accepted as cleanup targets.
 use crate::cache_cleanup::{Access, Links, Plan};
 pub use crate::native_cache::Error;
-use crate::native_cache::{checked, linked, Cache};
+use crate::native_cache::{checked, linked, open_or_create, Cache};
 use cap_fs_ext::DirExt;
 use cap_std::fs::Dir;
 use std::collections::HashSet;
@@ -86,7 +86,7 @@ pub(crate) fn mark_used(path: &Path) -> Result<(), Error> {
         .create(true)
         .truncate(true)
         .follow(FollowSymlinks::No);
-    directory.open_with(stamp, &options)?;
+    open_or_create(&directory, stamp, &options)?;
     Ok(())
 }
 
@@ -141,6 +141,9 @@ pub struct Storage {
     root: PathBuf,
     lease: Cache,
     directory: Dir,
+    /// The Cargo home a build folder on FAT32 or exFAT keeps outside it
+    /// (`rust_toolchain::moved_cargo_home`, #16702), listed in the Rust compiler row.
+    moved_cargo: Option<PathBuf>,
 }
 
 impl Storage {
@@ -157,6 +160,7 @@ impl Storage {
             root: root.canonicalize()?,
             directory,
             lease,
+            moved_cargo: crate::rust_toolchain::moved_cargo_home(),
         };
         storage.validate_root()?;
         Ok(storage)

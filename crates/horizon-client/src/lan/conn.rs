@@ -7,10 +7,15 @@
 //! thread, frame, compress and encrypt what the game queues, and keep the
 //! keep-alive schedule on their own so a long tick never times a client out.
 mod cauldron_wire;
+#[cfg(test)]
+mod payload_order_tests;
 mod payloads;
-use super::config_payloads::ConfigIo;
+use super::config_payloads::{
+    ConfigIo, LockedConfigSink, negotiation_disconnect, payload_disconnect, receive_configuration,
+    send_payload_control,
+};
 use super::{
-    Body, Joined, NetEvent, Out, Shared,
+    Body, Joined, NetEvent, OneOrMany, Out, Shared, chunk_cache,
     data::{CORE_PACK, SyncData},
     forwarding,
     io_pool::{self, Session as _},
@@ -20,7 +25,7 @@ use crate::text::Text;
 use horizon_protocol::{
     PROTOCOL_VERSION,
     connection::{ConnWriter, Connection, Counters},
-    crypto::{offline_uuid, server_hash, uuid_string},
+    crypto::{OPTION_COMPRESSION, offline_uuid, uuid_string},
     packets::{
         Empty,
         configuration::{self as cfg, ClientInformation, KnownPack},
@@ -30,6 +35,7 @@ use horizon_protocol::{
     text::translatable,
 };
 use mod_api::{PayloadFrameStage, PayloadId, PayloadSendError};
+pub use payloads::{PreparedBundle, PreparedPayload};
 use std::{
     cell::Cell,
     net::TcpStream,
@@ -110,6 +116,8 @@ struct ConfigurationWatch {
 #[derive(Default)]
 struct WatchState {
     deadline: Option<Instant>,
+    #[cfg(windows)]
+    automatic_left: Duration,
     done: bool,
     fired: bool,
 }
@@ -184,8 +192,35 @@ impl ConfigurationWatch {
                 return;
             }
             s.deadline = deadline;
+            #[cfg(windows)]
+            {
+                s.automatic_left = self.left;
+            }
             wake.notify_one();
         }
+    }
+
+    /// A queued write can start while the automatic clock is paused and still
+    /// be blocked when that clock resumes. Windows keeps the timeout chosen at
+    /// the start of the write. Cap a single send by the remaining allowance even
+    /// then, without charging a prompt or the server's own work to that clock.
+    #[cfg(windows)]
+    fn limit_writes(&self, connection: &mut Connection) -> Result<(), String> {
+        let Some(shared) = self.shared.clone() else {
+            return Ok(());
+        };
+        connection
+            .writer
+            .limit_writes(move || {
+                let state = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                match state.deadline {
+                    Some(at) => state
+                        .automatic_left
+                        .min(at.saturating_duration_since(Instant::now())),
+                    None => state.automatic_left,
+                }
+            })
+            .map_err(|e| e.to_string())
     }
 
     /// The automatic steps' allowance stops running; `limit` from now holds instead, or no
@@ -476,6 +511,52 @@ pub enum Ruling {
     Replace(Vec<u8>),
 }
 
+/// Shared by sender clones to keep deferred payloads within their journal budget.
+#[derive(Default)]
+struct ConnectionInfo {
+    client_build: Option<String>,
+    far: std::sync::OnceLock<std::sync::Weak<crate::lod_net::Seat>>,
+    /// The players it holds a tab list entry for, as the packets it was sent left it.
+    tab: Mutex<Tab>,
+    /// Changes with each change of `tab`'s `listed`.
+    tab_version: std::sync::atomic::AtomicU64,
+    /// Its player left the server: no hub may list it again.
+    left: AtomicBool,
+}
+#[derive(Default)]
+struct Tab {
+    listed: crate::fast_hash::FxHashSet<u128>,
+    /// What the packets out for a mod's ruling ([`PlayerSender::take_staged`]) would change.
+    ruling: Vec<TabChange>,
+}
+/// What a packet does to a client's tab list.
+#[derive(Clone, Copy)]
+enum TabChange {
+    Add(u128),
+    Remove(u128),
+    /// The client goes back to configuration.
+    Clear,
+}
+impl TabChange {
+    /// Whether that changed `listed`.
+    fn apply(self, listed: &mut crate::fast_hash::FxHashSet<u128>) -> bool {
+        match self {
+            Self::Add(uuid) => listed.insert(uuid),
+            Self::Remove(uuid) => listed.remove(&uuid),
+            Self::Clear => !std::mem::take(listed).is_empty(),
+        }
+    }
+}
+/// A client's tab list as [`PlayerSender::tab_list`] finds it.
+pub(crate) struct TabList {
+    /// The entries it was sent.
+    pub now: crate::fast_hash::FxHashSet<u128>,
+    /// The entries it has once the packets waiting for the tick or a mod's ruling are sent.
+    pub then: crate::fast_hash::FxHashSet<u128>,
+    /// [`PlayerSender::tab_version`] of `now`.
+    pub version: u64,
+}
+
 /// The sending half given to the game thread.
 #[derive(Clone)]
 pub struct PlayerSender {
@@ -505,6 +586,7 @@ pub struct PlayerSender {
     wire: Option<Arc<Counters>>,
     /// Registry negotiation belongs to this live connection, never a process-wide UUID cache.
     pub datapack_offer: Option<Arc<[u8]>>,
+    pub(crate) data_map_generation: Arc<std::sync::atomic::AtomicU64>,
     /// The plugin channels the client announced, in configuration and play.
     pub announced: Arc<super::announced_channels::AnnouncedChannels>,
     /// Its `horizon:levels` answer: its revision and the levels besides its own it can view.
@@ -512,34 +594,42 @@ pub struct PlayerSender {
     /// The `horizon:menu_extra` payload layout the client reads: its revision answer,
     /// 0 for one that did not answer (the legacy layout, a menu of a block only).
     pub menu_extra_rev: u8,
+    /// The chunks its client keeps (`chunk_ref`); none when it is sent every chunk in full.
+    pub chunk_holds: Option<Arc<super::chunk_ref::Holds>>,
     /// The play packets sent and received, by id, while a mod counts them; shared with the
     /// connection's network thread, which counts what it receives.
     pub packet_counts: Arc<super::packet_counts::PacketCounts>,
     /// The host and port the client typed in its handshake ([`typed_address`]), None for a
     /// connection that sent none.
     pub connect: Option<(Arc<str>, u16)>,
-    /// The older release the client is on, `None` for 26.3 (`Connection::older_client`).
+    /// The older release the client is on, `None` for the pinned one (`Connection::older_client`).
     pub older_client: Option<horizon_protocol::adapter::ServerVersion>,
-    /// The player's far terrain seat (`lod_net`), once its connection made one.
-    far: Arc<std::sync::OnceLock<std::sync::Weak<crate::lod_net::Seat>>>,
+    info: Arc<ConnectionInfo>,
 }
 #[derive(Clone)]
 enum To {
     /// A connectionless actor: nothing is ever delivered.
     Disabled,
+    /// A server-side virtual operator: bounded in-memory capture, no TCP socket.
+    Virtual(Arc<super::virtual_op::CaptureSink>),
     /// A test's channel.
     Channel(Sender<Out>),
     /// A connection on the network threads, and its keep-alive clock.
     Pool(Arc<io_pool::Outbox>, Arc<KeepAliveWatch>),
 }
 impl PlayerSender {
+    /// Optional client-reported Horizon build from configuration, for diagnostics only.
+    pub(super) fn client_build(&self) -> Option<&str> {
+        self.info.client_build.as_deref()
+    }
+
     /// This player's far terrain seat, made when its connection entered play.
     pub fn far_seat(&self) -> Option<Arc<crate::lod_net::Seat>> {
-        self.far.get()?.upgrade()
+        self.info.far.get()?.upgrade()
     }
     /// This player's far terrain seat is `seat`, from now on, for every clone of the sender.
     pub(crate) fn set_far_seat(&self, seat: &Arc<crate::lod_net::Seat>) {
-        let _ = self.far.set(Arc::downgrade(seat));
+        let _ = self.info.far.set(Arc::downgrade(seat));
     }
     /// The player is about to be told of another level (a `Respawn` or a `Login`):
     /// far terrain judges nothing of it until the tick has settled it there
@@ -556,6 +646,7 @@ impl PlayerSender {
         let (outbox, kind) = match &self.to {
             To::Pool(outbox, _) => (Some(Arc::downgrade(outbox)), "pool"),
             To::Disabled => (None, "disabled"),
+            To::Virtual(_) => (None, "virtual"),
             To::Channel(_) => (None, "test channel"),
         };
         Box::new(move || {
@@ -611,13 +702,15 @@ impl PlayerSender {
             payload_transport: Transport::empty(),
             hidden_cauldron_kind: None,
             datapack_offer: None,
+            data_map_generation: Arc::default(),
             announced: Arc::default(),
             viewed_levels: Default::default(),
             menu_extra_rev: 0,
+            chunk_holds: None,
             packet_counts: Arc::default(),
             connect: None,
             older_client: None,
-            far: Arc::default(),
+            info: Arc::default(),
         }
     }
     #[cfg(test)]
@@ -657,18 +750,35 @@ impl PlayerSender {
             ),
             wire: None,
             datapack_offer: None,
+            data_map_generation: Arc::default(),
             announced: Arc::default(),
             viewed_levels: Default::default(),
             menu_extra_rev: 0,
+            chunk_holds: None,
             packet_counts: Arc::default(),
             connect: None,
             older_client: None,
-            far: Arc::default(),
+            info: Arc::default(),
         };
         (sender, move || inspect.queued_contents())
     }
     /// A connectionless actor has no writer, queue or packet delivery.
     pub fn disabled() -> Self {
+        Self::with_to(To::Disabled)
+    }
+    /// A virtual operator actor captures feedback and menu packets into an in-memory ring buffer
+    /// with no TCP socket or network thread.
+    pub fn virtual_capture(sink: Arc<super::virtual_op::CaptureSink>) -> Self {
+        Self::with_to(To::Virtual(sink))
+    }
+    /// The virtual operator capture sink, when this sender backs a virtual operator.
+    pub fn virtual_sink(&self) -> Option<&Arc<super::virtual_op::CaptureSink>> {
+        match &self.to {
+            To::Virtual(sink) => Some(sink),
+            _ => None,
+        }
+    }
+    fn with_to(to: To) -> Self {
         Self {
             undrained: Arc::default(),
             pending: Arc::default(),
@@ -677,18 +787,20 @@ impl PlayerSender {
             late: Arc::default(),
             taken: Arc::default(),
             framing: horizon_protocol::connection::Framing::Network(None),
-            to: To::Disabled,
+            to,
             wire: None,
             payload_transport: Transport::empty(),
             hidden_cauldron_kind: None,
             datapack_offer: None,
+            data_map_generation: Arc::default(),
             announced: Arc::default(),
             viewed_levels: Default::default(),
             menu_extra_rev: 0,
+            chunk_holds: None,
             packet_counts: Arc::default(),
             connect: None,
             older_client: None,
-            far: Arc::default(),
+            info: Arc::default(),
         }
     }
     /// The bytes received from and sent to the client on the wire so far.
@@ -748,85 +860,123 @@ impl PlayerSender {
             None => Some(body),
         }
     }
-    /// Prepare a whole encoded packet without publishing it. The channel is diagnostic only;
-    /// its wire identifier must already be included in `body`.
-    pub fn prepare_payload(
-        &self,
-        body: Vec<u8>,
-        id: &PayloadId,
-    ) -> Result<PreparedPayload, PayloadSendError> {
-        let To::Pool(outbox, _) = &self.to else {
-            return Err(PayloadSendError::Disconnected);
-        };
-        if !outbox.alive() {
-            return Err(PayloadSendError::Disconnected);
-        }
-        let bytes = self
-            .framing
-            .contents_owned(body)
-            .map_err(|e| match e.frame_limit() {
-                Some(d) => PayloadSendError::FrameTooLarge {
-                    id: id.clone(),
-                    stage: match d.stage {
-                        horizon_protocol::frame::FrameSize::Encoded => PayloadFrameStage::Encoded,
-                        horizon_protocol::frame::FrameSize::Uncompressed => {
-                            PayloadFrameStage::Uncompressed
-                        }
-                    },
-                    size: d.size as u64,
-                    limit: d.limit as u64,
-                },
-                None => PayloadSendError::EncodeFailed(e.to_string()),
-            })?;
-        // Bookkeeping for PreparedPayload and the transaction's deferred journal record,
-        // including geometric journal growth (records are at most 256 bytes). This is
-        // retained-memory accounting, not a packet count or application-body cap.
-        let cost = io_pool::charge(bytes.capacity()).saturating_add(512);
-        if !self.reserve(cost) {
-            return Err(PayloadSendError::Backpressure);
-        }
-        Ok(PreparedPayload {
-            sender: self.clone(),
-            bytes: Some(bytes),
-            cost,
-        })
-    }
     pub fn send(&self, body: Vec<u8>) {
         self.send_body(body.into());
     }
+    /// Whether this client was sent `uuid`'s tab list entry and no removal since.
+    pub fn has_tab_entry(&self, uuid: u128) -> bool {
+        self.tab().listed.contains(&uuid)
+    }
+    fn tab(&self) -> std::sync::MutexGuard<'_, Tab> {
+        self.info.tab.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// Changes whenever a packet changed the client's tab list.
+    pub(crate) fn tab_version(&self) -> u64 {
+        self.info.tab_version.load(Ordering::Acquire)
+    }
+    /// The client's tab list, as it is and as the packets still waiting will leave it.
+    pub(crate) fn tab_list(&self) -> TabList {
+        // The waiting packets first, as where they are handed over.
+        let held = self.held();
+        let tab = self.tab();
+        let now = tab.listed.clone();
+        let mut then = now.clone();
+        for change in &tab.ruling {
+            change.apply(&mut then);
+        }
+        let version = self.tab_version();
+        drop(tab);
+        tab_changes(&held, |change| {
+            change.apply(&mut then);
+        });
+        TabList { now, then, version }
+    }
+    pub(crate) fn mark_left(&self) {
+        self.info.left.store(true, Ordering::Release);
+    }
+    pub(crate) fn has_left(&self) -> bool {
+        self.info.left.load(Ordering::Acquire)
+    }
+
+    /// Call with the finished packets about to enter the connection's queue, and hold what it
+    /// returns until they are in: it follows their tab list packets under one lock, so the set
+    /// changes as the queue does, in the queue's order. A packet a mod's ruling cancels never
+    /// comes here.
+    #[must_use]
+    fn note_tab(&self, bodies: &[Body]) -> Option<std::sync::MutexGuard<'_, Tab>> {
+        let mut tab = None;
+        tab_changes(bodies, |change| {
+            let tab = tab.get_or_insert_with(|| self.tab());
+            if change.apply(&mut tab.listed) {
+                self.info.tab_version.fetch_add(1, Ordering::Release);
+            }
+        });
+        tab
+    }
+
     fn send_body(&self, body: Body) {
-        if matches!(self.to, To::Disabled) {
-            return;
+        match &self.to {
+            To::Disabled => return,
+            To::Virtual(sink) => {
+                let _order = self.note_tab(std::slice::from_ref(&body));
+                for packet in body.packets() {
+                    sink.record_packet(packet);
+                }
+                return;
+            }
+            _ => {}
         }
-        let Some(body) = cauldron_wire::project(body, self.hidden_cauldron_kind) else {
-            return;
-        };
-        let body = body.marked(sent_by_mod());
-        if !self.reserve_body(io_pool::charge(body.retained())) {
-            self.close();
-            return;
+        let from_mod = sent_by_mod();
+        // A run a ruling could reach goes out as its packets, each ruled on its own (see
+        // `expand_run_for_ruling`); any other run goes whole and is framed packet by packet.
+        for body in cauldron_wire::project(body, self.hidden_cauldron_kind) {
+            for body in expand_run_for_ruling(body, from_mod) {
+                let body = body.marked(from_mod);
+                if !self.reserve_body(io_pool::charge(body.retained())) {
+                    self.close();
+                    return;
+                }
+                self.count_body(&body);
+                self.stage_if_watched(&body);
+                if HOLDING.get() || self.staging() {
+                    self.held().push(body);
+                } else {
+                    self.flush();
+                    let _order = self.note_tab(std::slice::from_ref(&body));
+                    match &self.to {
+                        To::Disabled | To::Virtual(_) => {}
+                        To::Channel(tx) => {
+                            // As one body at a time was: a run's packets each as a packet.
+                            if matches!(body, Body::Run(_)) {
+                                for packet in body.into_packets() {
+                                    drop(tx.send(Out::Packet(packet)));
+                                }
+                            } else {
+                                drop(tx.send(Out::Packet(body.into_vec())));
+                            }
+                        }
+                        To::Pool(outbox, _) => outbox.send(vec![body], None),
+                    }
+                }
+            }
         }
-        self.packet_counts.add_body(&body);
-        self.stage_if_watched(&body);
-        if HOLDING.get() || self.staging() {
-            self.held().push(body);
-        } else {
-            self.flush();
-            match &self.to {
-                To::Disabled => {}
-                To::Channel(tx) => drop(tx.send(Out::Packet(body.into_vec()))),
-                To::Pool(outbox, _) => outbox.send(vec![body], None),
+    }
+    /// Count a body: each packet of a run under its own id.
+    fn count_body(&self, body: &Body) {
+        if super::packet_counts::counting() {
+            for packet in body.packets() {
+                self.packet_counts.add_body(packet);
             }
         }
     }
     /// Packets queued for the network thread or held by the tick, and their bytes.
     pub fn queued(&self) -> (usize, usize) {
-        if matches!(self.to, To::Disabled) {
+        if matches!(self.to, To::Disabled | To::Virtual(_)) {
             return (0, 0);
         }
         let waiting = match &self.to {
             To::Pool(outbox, _) => outbox.queued(),
-            To::Channel(_) | To::Disabled => 0,
+            To::Channel(_) | To::Disabled | To::Virtual(_) => 0,
         };
         (
             waiting + self.held().len(),
@@ -840,13 +990,24 @@ impl PlayerSender {
     }
     /// Whether the tick holds packets it has not handed to the network thread yet.
     pub fn flush_pending(&self) -> bool {
-        !matches!(self.to, To::Disabled) && !self.held().is_empty()
+        !matches!(self.to, To::Disabled | To::Virtual(_)) && !self.held().is_empty()
     }
     /// Several packets in order, as [`Self::send`] each: under one lock
     /// while the tick holds them. Shared bodies stay shared up to the wire.
     pub fn send_many<B: Into<Body>>(&self, bodies: impl IntoIterator<Item = B>) {
-        if matches!(self.to, To::Disabled) {
-            return;
+        match &self.to {
+            To::Disabled => return,
+            To::Virtual(sink) => {
+                for body in bodies {
+                    let body = body.into();
+                    let _order = self.note_tab(std::slice::from_ref(&body));
+                    for packet in body.packets() {
+                        sink.record_packet(packet);
+                    }
+                }
+                return;
+            }
+            _ => {}
         }
         if !HOLDING.get() && !self.staging() {
             bodies
@@ -861,17 +1022,28 @@ impl PlayerSender {
         let start = held.len();
         let mut cost = 0usize;
         for body in bodies {
-            let Some(body) = cauldron_wire::project(body.into(), self.hidden_cauldron_kind) else {
-                continue;
-            };
-            let body = Body::marked(body, from_mod);
-            cost = cost.saturating_add(io_pool::charge(body.retained()));
-            held.push(body);
+            let body = body.into();
+            for body in cauldron_wire::project(body, self.hidden_cauldron_kind) {
+                for body in expand_run_for_ruling(body, from_mod) {
+                    let body = Body::marked(body, from_mod);
+                    cost = cost.saturating_add(io_pool::charge(body.retained()));
+                    held.push(body);
+                }
+            }
         }
         if self.reserve_body(cost) {
-            if super::packet_counts::counting() {
+            for body in &held[start..] {
+                self.count_body(body);
+            }
+            // A body of a watched id starts staging, as the one-body send does.
+            if held[start..].iter().any(body_watched) {
+                self.set_staging(true);
+            }
+            // A watched id starts staging, as [`Self::send_body`] does: it and the rest of the
+            // batch wait for the ruling.
+            if super::outgoing_watch::any() {
                 for body in &held[start..] {
-                    self.packet_counts.add_body(body);
+                    self.stage_if_watched(body);
                 }
             }
             return;
@@ -884,7 +1056,7 @@ impl PlayerSender {
                 self.close();
                 return;
             }
-            self.packet_counts.add_body(&body);
+            self.count_body(&body);
             self.stage_if_watched(&body);
             held.push(body);
         }
@@ -908,16 +1080,75 @@ impl PlayerSender {
     }
     /// A watched packet starts staging: it and everything sent after it wait, so nothing overtakes
     /// it. What was sent before it is already out (or held by the tick, and ruled with it).
-    fn stage_if_watched(&self, body: &[u8]) {
-        if super::outgoing_watch::any() && super::outgoing_watch::watched_body(body) {
+    fn stage_if_watched(&self, body: &Body) {
+        if body_watched(body) {
             self.set_staging(true);
         }
     }
-    /// The packets held for the ruling, in order, taken out of the queue.
+    /// The packets held for the ruling, in order, taken out of the queue. A run held
+    /// whole (no watch matched it when it was queued, but one may match a packet in it
+    /// by ruling time) is taken as its packets, each ruled on its own: the run's charge
+    /// is handed back and its packets' taken instead, and `taken` counts packets, so
+    /// the ruling's counts and charges match the send path's expansion of a watched run.
+    /// A payload published while staging recorded its place as a count of held bodies;
+    /// unpacking a run turns one body into many packets, so its place is remapped to
+    /// packets here, in the same step, before a payload published against the new
+    /// `taken` can read the old count.
     pub fn take_staged(&self) -> Vec<Body> {
-        let mut held = self.held();
-        self.taken.store(held.len(), Ordering::Relaxed);
-        std::mem::take(&mut *held)
+        // The late list first, as in `publish` and `release_ruled`: the drain, the remap
+        // and the new `taken` are one step a publishing payload cannot land between.
+        let mut late = self.late.lock().unwrap_or_else(PoisonError::into_inner);
+        let taken_before = self.taken.load(Ordering::Relaxed);
+        let held_bodies = {
+            let mut held = self.held();
+            let mut tab = self.tab();
+            tab_changes(&held, |change| tab.ruling.push(change));
+            std::mem::take(&mut *held)
+        };
+        let mut staged = Vec::with_capacity(held_bodies.len());
+        // How many packets each held body was taken as: a run dropped for want of budget
+        // (below) counts none, so a late place behind it lands behind what was taken.
+        let mut taken_as = Vec::with_capacity(held_bodies.len());
+        for body in held_bodies {
+            if matches!(body, Body::Run(_)) {
+                let cost = io_pool::charge(body.retained());
+                let unpacked = body.unpack();
+                self.pending.fetch_sub(cost, Ordering::AcqRel);
+                let sum = unpacked.iter().fold(0usize, |sum, packet| {
+                    sum.saturating_add(io_pool::charge(packet.retained()))
+                });
+                if !self.reserve_body(sum) {
+                    // Uncharged, these packets are not handed out: a ruling that cancelled
+                    // or replaced one would refund a charge never taken (as `send` drops
+                    // the body it could not reserve).
+                    self.close();
+                    taken_as.push(0);
+                    continue;
+                }
+                taken_as.push(unpacked.len());
+                staged.extend(unpacked);
+            } else {
+                taken_as.push(1);
+                staged.push(body);
+            }
+        }
+        // `before[i]` is how many packets the first `i` held bodies were taken as. A late
+        // payload at or behind `taken_before` was already remapped by an earlier take.
+        let mut before = Vec::with_capacity(taken_as.len() + 1);
+        let mut total = 0usize;
+        before.push(total);
+        for count in &taken_as {
+            total += count;
+            before.push(total);
+        }
+        for payload in late.iter_mut() {
+            if let Some(at) = payload.at.checked_sub(taken_before) {
+                payload.at = taken_before + before[at.min(taken_as.len())];
+            }
+        }
+        self.taken
+            .store(taken_before + staged.len(), Ordering::Relaxed);
+        staged
     }
     /// The mods' ruling on packets [`Self::take_staged`] took: kept ones go out as they were,
     /// cancelled ones are dropped, replaced ones go out with their new bytes (id included), all
@@ -956,6 +1187,7 @@ impl PlayerSender {
             None => starts[at],
             Some(after) => ruled_len + after,
         });
+        self.tab().ruling.clear();
         // Only now: what a mod sent while it ruled stayed behind what it ruled on.
         self.set_staging(false);
         drop(late);
@@ -984,17 +1216,35 @@ impl PlayerSender {
         if bodies.is_empty() {
             return;
         }
+        let _order = match &self.to {
+            To::Disabled => None,
+            _ => self.note_tab(bodies),
+        };
         match &self.to {
             To::Disabled => bodies.clear(),
+            To::Virtual(sink) => {
+                for body in bodies.drain(..) {
+                    for packet in body.packets() {
+                        sink.record_packet(packet);
+                    }
+                }
+            }
             To::Channel(tx) => drop(tx.send(unshared(std::mem::take(bodies)))),
             To::Pool(outbox, _) => outbox.send_from(bodies, None),
         }
     }
-    /// Queue a payload that waited for a ruling, with the charge it reserved.
+    /// Queue a payload (or bundle) that waited for a ruling, with the charge it reserved.
     fn publish_late(&self, payload: LatePayload) {
         if let To::Pool(outbox, _) = &self.to {
             // A refused payload gives its charge back itself, as it drops.
-            outbox.publish(payload.bytes, payload.cost);
+            match payload.body {
+                LatePayloadBody::Single(bytes, cost) => {
+                    outbox.publish(bytes, cost);
+                }
+                LatePayloadBody::Bundle(packets) => {
+                    outbox.publish_many(packets);
+                }
+            }
         }
     }
     /// Give back what a body that is not sent was charged.
@@ -1007,8 +1257,19 @@ impl PlayerSender {
         if held.is_empty() {
             return;
         }
+        let _order = match &self.to {
+            To::Disabled => None,
+            _ => self.note_tab(&held),
+        };
         match &self.to {
             To::Disabled => held.clear(),
+            To::Virtual(sink) => {
+                for body in held.drain(..) {
+                    for packet in body.packets() {
+                        sink.record_packet(packet);
+                    }
+                }
+            }
             To::Channel(tx) => drop(tx.send(unshared(std::mem::take(&mut *held)))),
             To::Pool(outbox, _) => outbox.send_from(&mut held, None),
         }
@@ -1030,6 +1291,7 @@ impl PlayerSender {
         }
         match &self.to {
             To::Disabled => {}
+            To::Virtual(sink) => sink.record_disconnect(&reason),
             To::Channel(tx) => drop(tx.send(Out::Disconnect(reason))),
             To::Pool(outbox, _) => {
                 let body = play::Clientbound::Disconnect(cfg::Disconnect { reason }).encode();
@@ -1038,9 +1300,39 @@ impl PlayerSender {
                     self.close();
                     return;
                 }
-                self.packet_counts.add_body(&body);
+                self.count_body(&body);
                 outbox.send(vec![body], Some(io_pool::End::Disconnect));
             }
+        }
+    }
+}
+
+/// What `bodies` do to the client's tab list, in order.
+fn tab_changes(bodies: &[Body], mut each: impl FnMut(TabChange)) {
+    use horizon_protocol::ids::play::clientbound as pid;
+    for packet in bodies.iter().flat_map(Body::packets) {
+        let mut reader = horizon_protocol::buf::Reader::new(packet);
+        let Ok(id) = reader.varint() else {
+            continue;
+        };
+        let payload = &packet[reader.position()..];
+        if id == pid::START_CONFIGURATION {
+            each(TabChange::Clear);
+            continue;
+        }
+        // Only an update that adds matters: its first action bit.
+        let adds = id == pid::PLAYER_INFO_UPDATE && payload.first().is_some_and(|a| a & 1 != 0);
+        if !adds && id != pid::PLAYER_INFO_REMOVE {
+            continue;
+        }
+        match play::Clientbound::decode(id, payload) {
+            Ok(play::Clientbound::PlayerInfoUpdate(p)) => {
+                p.entries.iter().for_each(|e| each(TabChange::Add(e.uuid)));
+            }
+            Ok(play::Clientbound::PlayerInfoRemove(p)) => {
+                p.uuids.into_iter().for_each(|u| each(TabChange::Remove(u)));
+            }
+            _ => {}
         }
     }
 }
@@ -1051,68 +1343,49 @@ fn sent_by_mod() -> bool {
     super::outgoing_watch::any() && mod_api::content::crash::current_native_mod().is_some()
 }
 
-/// Held bodies as a test's channel gives them: each its own bytes.
-fn unshared(held: Vec<Body>) -> Out {
-    Out::Packets(held.into_iter().map(Body::into_vec).collect())
+/// A run as it goes out: itself, unless a mod's ruling could reach its packets, when it is
+/// its packets as bodies of their own, each ruled on (and marked) on its own as a body for
+/// one packet was. That is when a packet in it is of a watched id, or it was sent while a
+/// mod's hook was running (its packets must carry the mark a run cannot). With nothing
+/// watched this costs one atomic read.
+fn expand_run_for_ruling(body: Body, from_mod: bool) -> OneOrMany {
+    if !matches!(body, Body::Run(_)) || !super::outgoing_watch::any() {
+        return OneOrMany::One(Some(body));
+    }
+    if !from_mod && !body_watched(&body) {
+        return OneOrMany::One(Some(body));
+    }
+    OneOrMany::Many(body.unpack().into_iter())
 }
 
-/// A prepared payload waiting for a ruling to end: its framed bytes, their charge and `at`, the
-/// number of packets sent to the player before it in the staged order.
+/// Whether any packet of `body` is of an id a mod watches.
+fn body_watched(body: &Body) -> bool {
+    super::outgoing_watch::any()
+        && body
+            .packets()
+            .into_iter()
+            .any(super::outgoing_watch::watched_body)
+}
+
+/// Held bodies as a test's channel gives them: each packet its own bytes.
+fn unshared(held: Vec<Body>) -> Out {
+    Out::Packets(
+        held.into_iter()
+            .flat_map(|body| body.into_packets())
+            .collect(),
+    )
+}
+
+/// A prepared payload or bundle waiting for a ruling to end: its framed bytes, their charge and `at`, where
+/// it sits in the staged order. `at` counts the packets `take_staged` has taken plus the bodies
+/// still held; taking those bodies remaps the held part to packets (see there).
 struct LatePayload {
     at: usize,
-    bytes: Vec<u8>,
-    cost: usize,
+    body: LatePayloadBody,
 }
-
-/// A transaction-owned packet. Dropping it cancels its retained-byte reservation.
-pub struct PreparedPayload {
-    sender: PlayerSender,
-    bytes: Option<Vec<u8>>,
-    cost: usize,
-}
-impl PreparedPayload {
-    /// Publish exactly the bytes prepared earlier, after the transaction commits.
-    pub fn publish(mut self) -> Result<(), PayloadSendError> {
-        let To::Pool(outbox, _) = &self.sender.to else {
-            unreachable!()
-        };
-        {
-            // Under the late list's lock, which `release_ruled` keeps until staging has ended.
-            let mut late = self
-                .sender
-                .late
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if self.sender.staging() {
-                // Packets wait for a ruling: this one waits behind exactly the ones sent before it.
-                if !outbox.alive() {
-                    return Err(PayloadSendError::Disconnected);
-                }
-                let bytes = self.bytes.take().expect("prepared bytes");
-                let at = self.sender.taken.load(Ordering::Relaxed) + self.sender.held().len();
-                late.push(LatePayload {
-                    at,
-                    bytes,
-                    cost: self.cost,
-                });
-                return Ok(());
-            }
-        }
-        self.sender.deliver_held();
-        let bytes = self.bytes.take().expect("prepared bytes");
-        if outbox.publish(bytes, self.cost) {
-            Ok(())
-        } else {
-            Err(PayloadSendError::Disconnected)
-        }
-    }
-}
-impl Drop for PreparedPayload {
-    fn drop(&mut self) {
-        if self.bytes.is_some() {
-            self.sender.pending.fetch_sub(self.cost, Ordering::Relaxed);
-        }
-    }
+enum LatePayloadBody {
+    Single(Vec<u8>, usize),
+    Bundle(Vec<(Vec<u8>, usize)>),
 }
 
 /// Hand every player's held packets to their network threads, waking each
@@ -1129,8 +1402,19 @@ pub fn flush_all<'a>(senders: impl IntoIterator<Item = &'a PlayerSender>) {
         if held.is_empty() {
             continue;
         }
+        let _order = match &s.to {
+            To::Disabled => None,
+            _ => s.note_tab(&held),
+        };
         match &s.to {
             To::Disabled => held.clear(),
+            To::Virtual(sink) => {
+                for body in held.drain(..) {
+                    for packet in body.packets() {
+                        sink.record_packet(packet);
+                    }
+                }
+            }
             To::Channel(tx) => drop(tx.send(unshared(std::mem::take(&mut *held)))),
             To::Pool(outbox, _) => {
                 if let Some(worker) = outbox.push_from(&mut held, None)
@@ -1147,6 +1431,11 @@ pub fn flush_all<'a>(senders: impl IntoIterator<Item = &'a PlayerSender>) {
     wake.into_iter().for_each(|w| w.wake());
 }
 
+fn connection_id_allowed(shared: &Shared, host: &str) -> bool {
+    let ids = &shared.config.allowed_connection_ids;
+    ids.is_empty() || handshake::connection_id(host).is_some_and(|id| ids.contains(&id))
+}
+
 /// LegacyQueryHandler: the pre-1.7 server list ping. What the first read
 /// holds decides the reply (1.3 and older: no more bytes; 1.4 and 1.5: 0x01;
 /// 1.6: 0x01 then the MC|PingHost payload); anything else gets no reply.
@@ -1158,6 +1447,10 @@ fn serve_legacy(mut stream: TcpStream, shared: &Shared) -> Result<(), String> {
     // The bytes of the first read: what arrived together.
     if let Ok(n) = stream.read(&mut chunk) {
         data.extend_from_slice(&chunk[..n]);
+    }
+    // Before 1.6 there is no host, so a required ID cannot be supplied.
+    if data.len() <= 2 && !connection_id_allowed(shared, "") {
+        return Ok(());
     }
     let in_string = |d: &[u8], at: &mut usize| -> Option<String> {
         let len = usize::from(u16::from_be_bytes([*d.get(*at)?, *d.get(*at + 1)?]));
@@ -1171,7 +1464,7 @@ fn serve_legacy(mut stream: TcpStream, shared: &Shared) -> Result<(), String> {
         ))
     };
     let motd = shared.motd();
-    let (online, max) = (shared.online(), shared.max_players());
+    let (online, max) = (shared.listed_online().len(), shared.max_players());
     let body = if data.len() == 1 {
         format!("{motd}\u{a7}{online}\u{a7}{max}")
     } else {
@@ -1193,7 +1486,8 @@ fn serve_legacy(mut stream: TcpStream, shared: &Shared) -> Result<(), String> {
                 }
                 && {
                     at += 1;
-                    in_string(&data, &mut at).is_some()
+                    in_string(&data, &mut at)
+                        .is_some_and(|host| connection_id_allowed(shared, &host))
                 }
                 && data
                     .get(at..at + 4)
@@ -1254,7 +1548,7 @@ pub(super) fn serve(
         Ok(1) => {
             counted.3.first_byte.store(true, Ordering::Release);
             super::flood::reached(super::flood::Stage::FirstByte);
-            if first[0] == 0xFE && shared.enable_status() {
+            if first[0] == 0xFE && shared.enable_status() && shared.config.enable_legacy_status {
                 return serve_legacy(stream, &shared);
             }
         }
@@ -1321,6 +1615,15 @@ fn serve_connection(
             _ => return Err("expected a handshake".into()),
         }
     };
+    // allowed-connection-ids (26.4): an empty list leaves every peer alone; otherwise
+    // the intention's host query must carry a listed `_id`. Status closes without a
+    // reply, as with enable-status off; login and transfer get a disconnect.
+    if !connection_id_allowed(&shared, &intention.host) {
+        if matches!(intention.intent, handshake::LOGIN | handshake::TRANSFER) {
+            login_disconnect(&mut c, &translatable("multiplayer.disconnect.generic", &[]));
+        }
+        return Ok(());
+    }
     match intention.intent {
         // ServerHandshakePacketListenerImpl: a server that does not reply
         // to status requests closes the connection.
@@ -1390,7 +1693,7 @@ fn typed_address(intention: &handshake::Intention, memory: bool) -> Option<(Arc<
 }
 
 /// The older release a client's handshake states, when this server lets it join
-/// (`horizon-accept-older-clients`): 26.2 down to 1.20.5. The client-direction adapter
+/// (`horizon-accept-older-clients`): 26.3 down to 1.20.5. The client-direction adapter
 /// also knows older releases whose server-direction layouts are not implemented.
 fn older_client(
     shared: &Shared,
@@ -1399,7 +1702,7 @@ fn older_client(
     use horizon_protocol::adapter::ServerVersion;
     let version = ServerVersion::from_protocol(protocol)?;
     (shared.config.accept_older_clients
-        && version.at_most(ServerVersion::V26_2)
+        && version.at_most(ServerVersion::V26_4)
         && !version.at_most(ServerVersion::V1_20_3))
     .then_some(version)
 }
@@ -1508,6 +1811,11 @@ fn refuse_cookie_in_configuration(
 /// ServerLoginPacketListenerImpl.onDisconnect, once the server thread sees
 /// the connection closed: by a refusal, or by the client ("Disconnected").
 fn lost(shared: &Shared, user: &str, text: &str) {
+    // Some of `text` comes from the client (its mod list): one log line, whatever it holds.
+    let text: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
     if let Some(log) = &shared.config.log {
         (log.write)(
             "Server thread",
@@ -1533,36 +1841,24 @@ fn authenticate(
     user: &str,
 ) -> Result<Result<(u128, Vec<login::Property>), String>, String> {
     let e = |e: horizon_protocol::Error| e.to_string();
-    let mut challenge = [0u8; 4];
-    horizon_protocol::crypto::random_bytes(&mut challenge).map_err(e)?;
-    c.send(
-        &login::Clientbound::Hello(login::Hello {
-            server_id: String::new(),
-            public_key: online.public_der.clone(),
-            challenge: challenge.to_vec(),
-            should_authenticate: true,
-        })
-        .encode(),
-    )
-    .map_err(e)?;
-    let (id, payload) = c.recv().map_err(e)?;
-    let key = match login::Serverbound::decode(id, &payload).map_err(e)? {
-        login::Serverbound::Key(k) => k,
-        _ => return Err("Unexpected packet during login".into()),
+    let (digest, session) = match c.older_client().filter(|v| !v.is_pinned_layout()) {
+        // A client before 26.4 still logs in with RSA, encrypted as soon as its key arrives.
+        Some(version) => (
+            horizon_protocol::login_server::legacy_key_exchange(c, online.legacy_key(), version)?,
+            None,
+        ),
+        None => {
+            let session = horizon_protocol::login_server::key_exchange(
+                c,
+                &online.key,
+                &online.public_der,
+                name,
+            )
+            .map_err(|_| "Protocol error".to_owned())?;
+            // ServerboundKeyPacket: the client proved it derived the same session keys.
+            (session.authentication_digest(), Some(session))
+        }
     };
-    // ServerboundKeyPacket.isChallengeValid and getSecretKey.
-    let protocol_error = || "Protocol error".to_owned();
-    if online.key.decrypt(&key.challenge).ok().as_deref() != Some(&challenge[..]) {
-        return Err(protocol_error());
-    }
-    let secret: [u8; 16] = online
-        .key
-        .decrypt(&key.key)
-        .ok()
-        .and_then(|s| s.try_into().ok())
-        .ok_or_else(protocol_error)?;
-    let digest = server_hash("", &secret, &online.public_der);
-    c.enable_encryption(&secret);
     let thread = format!(
         "User Authenticator #{}",
         AUTHENTICATORS.fetch_add(1, Ordering::Relaxed) + 1
@@ -1573,13 +1869,15 @@ fn authenticate(
         }
     };
     let ip = online.prevent_proxy.then(|| address.ip());
-    match crate::auth::has_joined(name, &digest, ip) {
+    // Vanilla verifies the signature and runs `hasJoinedServer` before sending
+    // `ApplyOptions`: a refused login goes out unencrypted.
+    let profile = match crate::auth::has_joined(name, &digest, ip) {
         Ok(Some(profile)) => {
             log(
                 "INFO",
                 &format!("UUID of player {name} is {}", uuid_string(profile.uuid)),
             );
-            Ok(Ok((profile.uuid, profile.properties)))
+            profile
         }
         Ok(None) => {
             super::flood::reached(super::flood::Stage::VerifyFailed);
@@ -1594,7 +1892,7 @@ fn authenticate(
                 "ERROR",
                 &format!("Username '{name}' tried to join with an invalid session"),
             );
-            Ok(Err(text))
+            return Ok(Err(text));
         }
         Err(_) => {
             super::flood::reached(super::flood::Stage::VerifyUnavailable);
@@ -1609,9 +1907,14 @@ fn authenticate(
                 "ERROR",
                 "Couldn't verify username because servers are unavailable",
             );
-            Ok(Err(text))
+            return Ok(Err(text));
         }
+    };
+    // The encryption switch is acknowledged before either side uses it.
+    if let Some(session) = &session {
+        horizon_protocol::login_server::apply_encryption(c, session).map_err(e)?;
     }
+    Ok(Ok((profile.uuid, profile.properties)))
 }
 
 /// The profile property limits the login success keeps (`ExtraCodecs.GAME_PROFILE_PROPERTIES`):
@@ -1947,11 +2250,14 @@ fn serve_login(
     let result = login_and_configure(&mut c, shared, uuid, &name, &user, properties);
     match result {
         Ok(Some(parts)) => {
+            // Asked while the admission still releases the uuid if the mod's factory panics.
+            let rewriter = super::clientbound_rewriter::clientbound_rewriter_for(uuid);
             admitted.disarm();
             play(
                 c,
                 shared,
                 parts,
+                rewriter,
                 address,
                 typed,
                 counted,
@@ -2011,7 +2317,9 @@ struct Parts {
     properties: Vec<login::Property>,
     info: ClientInformation,
     brand: String,
+    client_build: Option<String>,
     datapack_offer: Option<Vec<u8>>,
+    data_map_generation: u64,
     channels: super::config_payloads::EngineChannels,
 }
 
@@ -2030,6 +2338,8 @@ fn login_and_configure(
     // The place is taken already (`try_admit`): from here each step runs to a deadline, its
     // writes included, and the watch closes the connection when one passes.
     let mut watch = ConfigurationWatch::start(c, limits.automatic)?;
+    #[cfg(windows)]
+    watch.limit_writes(c)?;
     let result = configure(
         c,
         shared,
@@ -2040,6 +2350,10 @@ fn login_and_configure(
     );
     if watch.finish() {
         return Err(horizon_protocol::Error::timed_out().to_string());
+    }
+    #[cfg(windows)]
+    if matches!(result, Ok(Some(_))) {
+        c.writer.clear_write_limit().map_err(|e| e.to_string())?;
     }
     result
 }
@@ -2058,10 +2372,20 @@ fn configure(
     let mut automatic = limits.automatic;
     // ServerLoginPacketListenerImpl: memory connections are not compressed.
     let threshold = shared.config.compression_threshold;
-    if threshold >= 0 && !c.is_memory() {
-        c.send(&login::Clientbound::Compression(login::Compression { threshold }).encode())
-            .map_err(e)?;
-        c.set_compression(threshold);
+    let compress = threshold >= 0 && !c.is_memory();
+    // A client before 26.4 compresses as soon as it is told the threshold, both ways.
+    let legacy = c.older_client().is_some_and(|v| !v.is_pinned_layout());
+    if compress {
+        // ClientboundSetupCompressionPacket: the threshold is stored now and applied with the login
+        // finished packet's options.
+        c.send(
+            &login::Clientbound::SetupCompression(login::SetupCompression { threshold }).encode(),
+        )
+        .map_err(e)?;
+        if legacy {
+            c.set_compression(threshold);
+        }
+        REMOTE_THRESHOLD.store(threshold, Ordering::Relaxed);
     }
     c.send(
         &login::Clientbound::LoginFinished(login::LoginFinished {
@@ -2071,6 +2395,7 @@ fn configure(
                 properties: properties.clone(),
             },
             session: uuid,
+            options: if compress { OPTION_COMPRESSION } else { 0 },
         })
         .encode(),
     )
@@ -2087,6 +2412,10 @@ fn configure(
             return Ok(None);
         }
         _ => return Err("unexpected packet during login".into()),
+    }
+    // The acknowledgement itself is uncompressed; from here on both directions are.
+    if compress && !legacy {
+        c.set_compression(threshold);
     }
     c.reader.set_read_timeout(Some(READ_TIMEOUT)).map_err(e)?;
     super::flood::reached(super::flood::Stage::Configuration);
@@ -2223,11 +2552,13 @@ fn configure(
             cfg::Serverbound::SelectKnownPacks(p) => {
                 // A Horizon client that never answered predates the negotiation.
                 if let Err(error) = payload_negotiation.finish_without_offer() {
-                    return Err(negotiation_disconnect(c, error));
+                    return Err(negotiation_disconnect(c, &payload_negotiation, error));
                 }
                 if payload_transport.epoch().is_none()
-                    && let Err(error) =
-                        payload_transport.accept(payload_negotiation.accepted().unwrap_or_default())
+                    && let Err(error) = payload_transport.accept_negotiated(
+                        payload_negotiation.accepted().unwrap_or_default(),
+                        payload_negotiation.peer_negotiated(),
+                    )
                 {
                     return Err(payload_disconnect(c, error));
                 }
@@ -2241,7 +2572,7 @@ fn configure(
     };
     // An older client's packet ids are translated, not yet what is inside them (#10404): the registry data,
     // tags and play packets would reach it in 26.3's ids and layouts, so it is turned away before them.
-    if let Some(version) = c.older_client()
+    if let Some(version) = c.older_client().filter(|v| !v.is_pinned_layout())
         && !shared.config.older_clients_play
     {
         let text = super::OLDER_CLIENTS_UNFINISHED;
@@ -2277,6 +2608,11 @@ fn configure(
         )?;
         c.ask_viewed_levels().map_err(e)?;
         c.ask_menu_extra_rev().map_err(e)?;
+        if !c.is_memory()
+            && let Some(world) = shared.chunk_refs.world(uuid)
+        {
+            c.ask_chunk_ref(world).map_err(e)?;
+        }
     }
     // And how far it samples far terrain for it (crate::lod_net).
     if brand == "horizon" && shared.config.lod_distance > 0 {
@@ -2300,15 +2636,18 @@ fn configure(
         );
         return Ok(None);
     }
-    // Custom component and statistic IDs need Horizon's registry check.
+    // Custom component, statistic and potion IDs need Horizon's registry check.
     // Operators may require Horizon clients without either extension.
     if brand != "horizon"
-        && (shared.config.horizon_clients_only || crate::content_identity::requires_horizon())
+        && (shared.config.horizon_clients_only
+            // A mod registered items, blocks, effects or other content.
+            || sync.content_identity.is_some()
+            || crate::content_identity::requires_horizon())
     {
         let text = if shared.config.horizon_clients_only {
             super::HORIZON_CLIENTS_ONLY_REASON
         } else {
-            crate::content_identity::MISMATCH
+            crate::content_identity::NEEDS_HORIZON
         };
         let reason = horizon_core::nbt::Tag::String(horizon_core::nbt::JavaString::from(text));
         let _ = send(c, cfg::Clientbound::Disconnect(cfg::Disconnect { reason }));
@@ -2357,6 +2696,7 @@ fn configure(
                 cfg::Serverbound::CookieResponse(_) => {
                     return refuse_cookie_in_configuration(c, shared, user);
                 }
+                cfg::Serverbound::SelectKnownPacks(_) => return Err(UNEXPECTED_TASK.into()),
                 _ => {}
             }
         }
@@ -2388,6 +2728,29 @@ fn configure(
             }
         }
         crate::datapack_net::Step::Refuse(text) => {
+            let reason =
+                horizon_core::nbt::Tag::String(horizon_core::nbt::JavaString::from(text.as_str()));
+            let _ = send(c, cfg::Clientbound::Disconnect(cfg::Disconnect { reason }));
+            lost(shared, &format!("{name} ({})", uuid_string(uuid)), &text);
+            return Ok(None);
+        }
+    }
+    let mut data_map_generation = 0;
+    match crate::data_maps_net::server_step(brand == "horizon") {
+        crate::data_maps_net::Step::Nothing => {}
+        crate::data_maps_net::Step::Send(data) => {
+            data_map_generation = data.generation;
+            for data in crate::data_maps_net::chunks(&data.bytes)? {
+                send(
+                    c,
+                    cfg::Clientbound::CustomPayload(cfg::CustomPayload {
+                        channel: crate::data_maps_net::CHANNEL.into(),
+                        data,
+                    }),
+                )?;
+            }
+        }
+        crate::data_maps_net::Step::Refuse(text) => {
             let reason =
                 horizon_core::nbt::Tag::String(horizon_core::nbt::JavaString::from(text.as_str()));
             let _ = send(c, cfg::Clientbound::Disconnect(cfg::Disconnect { reason }));
@@ -2474,6 +2837,7 @@ fn configure(
             cfg::Serverbound::CookieResponse(_) => {
                 return refuse_cookie_in_configuration(c, shared, user);
             }
+            cfg::Serverbound::SelectKnownPacks(_) => return Err(UNEXPECTED_TASK.into()),
             _ => {}
         }
     }
@@ -2495,7 +2859,9 @@ fn configure(
         properties,
         info,
         brand,
+        client_build: c.client_build.take(),
         datapack_offer,
+        data_map_generation,
     }))
 }
 
@@ -2545,82 +2911,6 @@ fn recv_within(c: &mut ConfigIo<'_>, left: &mut Duration) -> Result<(i32, Vec<u8
     let packet = packet.map_err(e)?;
     cleared?;
     Ok(packet)
-}
-
-fn send_payload_control(
-    c: &mut ConfigIo<'_>,
-    control: horizon_protocol::payload_negotiation::Control,
-) -> Result<(), String> {
-    c.send(
-        &cfg::Clientbound::CustomPayload(cfg::CustomPayload {
-            channel: horizon_protocol::payload_negotiation::CHANNEL.into(),
-            data: control.encode().map_err(|e| e.to_string())?,
-        })
-        .encode(),
-    )
-    .map_err(|e| e.to_string())
-}
-fn payload_disconnect(c: &mut ConfigIo<'_>, error: String) -> String {
-    let reason = horizon_core::nbt::Tag::String(error.as_str().into());
-    c.disconnect(reason);
-    error
-}
-/// [`payload_disconnect`] for a failed `horizon:payloads` negotiation: the reason names this
-/// build and the client's when they differ (crate::build_mismatch).
-fn negotiation_disconnect(
-    c: &mut ConfigIo<'_>,
-    error: horizon_protocol::payload_negotiation::Error,
-) -> String {
-    let error = error.to_string();
-    let this = crate::build_mismatch::this_build();
-    match crate::build_mismatch::refusal(Some(&this), c.client_build.as_deref(), &error) {
-        Some(text) => {
-            c.disconnect(super::data::component_nbt(&text.component()));
-            text.plain()
-        }
-        None => payload_disconnect(c, error),
-    }
-}
-
-/// Consume transport metadata in every configuration receive loop. Application
-/// payloads stay ordered for the configuration dispatcher (not implemented here).
-fn receive_configuration(
-    c: &mut ConfigIo<'_>,
-    id: i32,
-    bytes: &[u8],
-    transport: &Transport,
-    negotiation: &mut horizon_protocol::payload_negotiation::Negotiation,
-) -> Result<Option<cfg::Serverbound>, String> {
-    let packet = cfg::Serverbound::decode_with_payload_codecs(id, bytes, &transport.local.codecs)
-        .map_err(|e| payload_disconnect(c, e.to_string()))?;
-    if let cfg::Serverbound::CustomPayload(payload) = &packet
-        && payload.channel == crate::build_mismatch::CHANNEL
-    {
-        c.client_build = crate::build_mismatch::decode(&payload.data);
-        return Ok(None);
-    }
-    if let cfg::Serverbound::CustomPayload(payload) = &packet
-        && payload.channel == horizon_protocol::payload_negotiation::CHANNEL
-    {
-        let result = horizon_protocol::payload_negotiation::Control::decode(&payload.data)
-            .and_then(|control| negotiation.receive(control));
-        let reply = result.map_err(|e| negotiation_disconnect(c, e))?;
-        if let Some(reply) = reply {
-            send_payload_control(c, reply)?;
-        }
-        if let Some(accepted) = negotiation.accepted() {
-            transport
-                .accept(accepted)
-                .map_err(|e| payload_disconnect(c, e))?;
-        }
-        return Ok(None);
-    }
-    match packet {
-        cfg::Serverbound::CustomPayload(payload) => c
-            .application(payload)
-            .map(|payload| payload.map(cfg::Serverbound::CustomPayload)),
-        packet => Ok(Some(packet)),
-    }
 }
 
 /// ServerboundResourcePackPacket.Action.DECLINED.
@@ -2809,7 +3099,7 @@ fn offer_pack(
 /// keeping the connection alive while the player reads. Finishing the
 /// configuration first is `finishCurrentTask` of the wrong task type, an
 /// error that drops the connection.
-fn accept_code_of_conduct(
+pub(super) fn accept_code_of_conduct(
     c: &mut ConfigIo<'_>,
     text: &str,
     info: &mut ClientInformation,
@@ -2822,9 +3112,7 @@ fn accept_code_of_conduct(
         .map_err(e)?;
     wait_alive(c, transport, negotiation, limit, |packet| match packet {
         Ok(cfg::Serverbound::AcceptCodeOfConduct(_)) => Some(Ok(())),
-        Ok(cfg::Serverbound::FinishConfiguration(_)) => {
-            Some(Err("Unexpected configuration task".to_owned()))
-        }
+        Ok(cfg::Serverbound::FinishConfiguration(_)) => Some(Err(UNEXPECTED_TASK.to_owned())),
         Ok(cfg::Serverbound::ClientInformation(i)) => {
             *info = i;
             None
@@ -2838,6 +3126,21 @@ fn accept_code_of_conduct(
 /// keep-alive every `KEEP_ALIVE_EVERY` meanwhile
 /// (ServerConfigurationPacketListenerImpl.tick), for at most `limit` over the
 /// network: the reader's deadline ends a wait the player never answers.
+/// ServerConfigurationPacketListenerImpl.finishCurrentTask of a task that is not the current one
+/// throws, an error that drops the connection.
+const UNEXPECTED_TASK: &str = "Unexpected configuration task";
+
+/// handleSelectKnownPacks after the known packs were answered: its `finishCurrentTask` is of a
+/// finished task. Dropping the connection also stops a client sending lists only to be decoded.
+fn known_packs_answered(
+    packet: Result<cfg::Serverbound, String>,
+) -> Result<cfg::Serverbound, String> {
+    match packet {
+        Ok(cfg::Serverbound::SelectKnownPacks(_)) => Err(UNEXPECTED_TASK.to_owned()),
+        packet => packet,
+    }
+}
+
 fn wait_alive<T>(
     c: &mut ConfigIo<'_>,
     transport: &Transport,
@@ -2891,7 +3194,7 @@ fn wait_alive_unbounded<T>(
                     Ok(None) => continue,
                     Err(e) => Err(e),
                 };
-                if let Some(result) = answer(packet) {
+                if let Some(result) = answer(known_packs_answered(packet)) {
                     break result;
                 }
             };
@@ -2899,11 +3202,18 @@ fn wait_alive_unbounded<T>(
             result
         });
     }
-    // The engine's channels live on ConfigIo, which the wait below borrows as a plain connection.
+    // The engine's channels and client build live on ConfigIo, which the wait below borrows as a
+    // plain connection.
     let mut channels = std::mem::take(&mut c.channels);
+    let mut client_build = c.client_build.take();
     let result = {
         let connection = &mut **c;
         let writer = Mutex::new(&mut connection.writer);
+        let mut sink = LockedConfigSink {
+            writer: &writer,
+            channels: &mut channels,
+            client_build: &mut client_build,
+        };
         std::thread::scope(|scope| {
             let (stop, stopped) = channel::<()>();
             let keep_writer = &writer;
@@ -2923,57 +3233,17 @@ fn wait_alive_unbounded<T>(
                 }
             });
             let result = loop {
-                let packet = match connection.reader.recv() {
-                    Ok((id, payload)) => cfg::Serverbound::decode_with_payload_codecs(
-                        id,
-                        &payload,
-                        &transport.local.codecs,
-                    )
-                    .map_err(|e| e.to_string()),
+                let (id, payload) = match connection.reader.recv() {
+                    Ok(packet) => packet,
                     Err(err) => break Err(err.to_string()),
                 };
-                if let Ok(cfg::Serverbound::CustomPayload(payload)) = &packet
-                    && payload.channel == horizon_protocol::payload_negotiation::CHANNEL
-                {
-                    let result = (|| {
-                        let control =
-                            horizon_protocol::payload_negotiation::Control::decode(&payload.data)
-                                .map_err(|e| e.to_string())?;
-                        if let Some(reply) =
-                            negotiation.receive(control).map_err(|e| e.to_string())?
-                        {
-                            let body = cfg::Clientbound::CustomPayload(
-                                horizon_protocol::packets::custom_payload::CustomPayload {
-                                    channel: horizon_protocol::payload_negotiation::CHANNEL.into(),
-                                    data: reply.encode().map_err(|e| e.to_string())?,
-                                },
-                            )
-                            .encode();
-                            writer
-                                .lock()
-                                .unwrap()
-                                .send(&body)
-                                .map_err(|e| e.to_string())?;
-                        }
-                        if let Some(accepted) = negotiation.accepted() {
-                            transport.accept(accepted)?;
-                        }
-                        Ok::<(), String>(())
-                    })();
-                    if let Err(error) = result {
-                        break Err(error);
-                    }
-                    continue;
-                }
-                // As receive_configuration does: the engine's channels are read here too.
-                if let Ok(cfg::Serverbound::CustomPayload(payload)) = &packet {
-                    match channels.receive(payload) {
-                        Ok(true) => continue,
-                        Ok(false) => {}
-                        Err(error) => break Err(error),
-                    }
-                }
-                if let Some(result) = answer(packet) {
+                let packet =
+                    match receive_configuration(&mut sink, id, &payload, transport, negotiation) {
+                        Ok(Some(packet)) => Ok(packet),
+                        Ok(None) => continue,
+                        Err(e) => Err(e),
+                    };
+                if let Some(result) = answer(known_packs_answered(packet)) {
                     break result;
                 }
             };
@@ -2982,13 +3252,15 @@ fn wait_alive_unbounded<T>(
         })
     };
     c.channels = channels;
-    result.map_err(|error| payload_disconnect(c, error))
+    c.client_build = client_build;
+    result
 }
 
 fn play(
     c: Connection,
     shared: &Arc<Shared>,
     parts: Parts,
+    rewriter: Option<Arc<dyn horizon_protocol::connection::ClientboundRewriter>>,
     address: std::net::SocketAddr,
     typed: Option<(Arc<str>, u16)>,
     counted: Option<super::Counted>,
@@ -3029,13 +3301,21 @@ fn play(
         payload_transport: parts.payload_transport.clone(),
         hidden_cauldron_kind: parts.hidden_cauldron_kind,
         datapack_offer: parts.datapack_offer.map(Into::into),
+        data_map_generation: Arc::new(parts.data_map_generation.into()),
         announced: parts.channels.announced.clone().unwrap_or_default(),
         viewed_levels: parts.channels.viewed_levels.answer(),
         menu_extra_rev: parts.channels.menu_extra_rev.revision(),
+        // Not for a client whose packets a mod rewrites or an older release reads.
+        chunk_holds: (rewriter.is_none() && c.older_client().is_none())
+            .then(|| parts.channels.chunk_ref.holds())
+            .flatten(),
         packet_counts: packet_counts.clone(),
         connect: typed,
         older_client: c.older_client(),
-        far: Arc::default(),
+        info: Arc::new(ConnectionInfo {
+            client_build: parts.client_build,
+            ..Default::default()
+        }),
     };
     let required_pack = shared
         .config
@@ -3069,6 +3349,7 @@ fn play(
         undrained,
         packet_counts,
         deferred: None,
+        fences: Vec::new(),
         far,
     };
     // The ServerPlayer is made with the configuration's client information (updateOptions).
@@ -3095,11 +3376,31 @@ fn play(
         session.closed();
         return;
     }
+    // From here a duplicate login may kick this session (see `Shared::playing`): marking it
+    // only after the `Joined` above queued puts any such kick behind it in the hub's events.
+    shared.mark_playing(parts.uuid);
     let report = before_play
         .as_ref()
         .and_then(|before_play| shared.reached_play(before_play));
-    let (socket, reader, writer) = c.detach();
-    io_pool::adopt(socket, (reader, writer), outbox, session, READ_TIMEOUT);
+    // ServerConnectionListener.startMemoryChannel: configureInMemoryPipeline adds no
+    // ReadTimeoutHandler (only the TCP listener's channels have one), so a memory connection
+    // (the integrated server's own player) never times out on a quiet or busy client.
+    // Its outbox is already uncapped for the same reason (`reserve_body`, `Outbox::new`'s
+    // `capped`): retention is the output queued while the client is stalled, and dropping
+    // it would corrupt the ordered stream while closing it would undo this exemption.
+    let timeout = if c.is_memory() {
+        Duration::MAX
+    } else {
+        READ_TIMEOUT
+    };
+    let (socket, reader, mut writer) = c.detach();
+    if let Some(rewriter) = rewriter {
+        writer.set_rewriter(
+            rewriter,
+            Some(Arc::new(shared.payload_local.codecs.clone())),
+        );
+    }
+    io_pool::adopt(socket, (reader, writer), outbox, session, timeout);
     // The minute's report, if reaching play made it due, waits until the socket is posted.
     if let Some(report) = report {
         shared.write_report(report);
@@ -3130,6 +3431,8 @@ struct PlayConn {
     packet_counts: Arc<super::packet_counts::PacketCounts>,
     /// Already-decoded play event awaiting ingress budget after `Refusal::Pressure`.
     deferred: Option<NetEvent>,
+    /// Export fences not echoed yet: packets received before them wait behind a mod's payload.
+    fences: Vec<Vec<u8>>,
     /// Its far terrain requests are answered on this thread, not by the tick.
     far: Option<Arc<crate::lod_net::Seat>>,
 }
@@ -3150,8 +3453,36 @@ impl PlayConn {
             .as_ref()
             .is_some_and(|(owner, _)| owner.eq_ignore_ascii_case(&self.name))
     }
+    /// A decoded event the game's queue refused: held to retry while that is only pressure, but a
+    /// packet larger than the whole queue could never be taken, and holding it would keep its
+    /// memory until the connection timed out. Such a packet is malformed: it disconnects.
+    fn refused(&mut self, err: crate::net::ingress::Refused<NetEvent>) -> io_pool::Verdict {
+        use io_pool::Verdict;
+        match err.reason {
+            crate::net::ingress::Refusal::Pressure if self.shared.events.fits(&err.value) => {
+                self.deferred = Some(err.value);
+                Verdict::Defer
+            }
+            crate::net::ingress::Refusal::Pressure => {
+                if let NetEvent::Packet(_, packet, bytes) = &err.value {
+                    self.undrained.taken(*bytes);
+                    return Verdict::Close(format!(
+                        "Invalid packet {}: larger than the incoming queue",
+                        packet.id()
+                    ));
+                }
+                Verdict::Close("incoming event larger than the incoming queue".to_owned())
+            }
+            crate::net::ingress::Refusal::Closed => Verdict::Close("server closed".to_owned()),
+        }
+    }
 }
 impl io_pool::Session for PlayConn {
+    #[cfg(feature = "wire-fixture")]
+    fn fixture_ordinal(&self) -> Option<u64> {
+        // Acceptance order, not the order concurrent login workers finished.
+        self.counted.as_ref().map(|counted| counted.2 + 1)
+    }
     /// Forward the player's packet, or say why it ends the connection: a
     /// required resource pack declined, a rate-limit excess, a cookie response
     /// nobody asked for, a malformed packet.
@@ -3180,7 +3511,7 @@ impl io_pool::Session for PlayConn {
             let mut body = horizon_protocol::buf::Writer::new();
             body.varint(id);
             body.bytes(&payload);
-            self.payload_sender.send(body.data);
+            self.fence(body.data);
             return Verdict::Go;
         }
         // Only the ids the protocol has: a client sending others (up to 2^31 of them) must not grow the
@@ -3326,15 +3657,7 @@ impl io_pool::Session for PlayConn {
                 if !self.undrained.handed(payload.len()) {
                     return kick(undrained_exceeded(&self.shared, &self.name));
                 }
-                let event = NetEvent::Packet(self.conn, Box::new(p), payload.len());
-                match self.shared.events.send(event) {
-                    Ok(()) => Verdict::Go,
-                    Err(err) if err.reason == crate::net::ingress::Refusal::Pressure => {
-                        self.deferred = Some(err.value);
-                        Verdict::Defer
-                    }
-                    Err(_) => Verdict::Close("server closed".to_owned()),
-                }
+                self.forward(NetEvent::Packet(self.conn, Box::new(p), payload.len()))
             }
             // A malformed packet disconnects like vanilla's decoder exception.
             Err(e) => Verdict::Close(format!("Invalid packet {id}: {e}")),
@@ -3345,14 +3668,7 @@ impl io_pool::Session for PlayConn {
         let Some(event) = self.deferred.take() else {
             return Verdict::Go;
         };
-        match self.shared.events.send(event) {
-            Ok(()) => Verdict::Go,
-            Err(err) if err.reason == crate::net::ingress::Refusal::Pressure => {
-                self.deferred = Some(err.value);
-                Verdict::Defer
-            }
-            Err(_) => Verdict::Close("server closed".to_owned()),
-        }
+        self.forward(event)
     }
     /// ServerCommonPacketListenerImpl.keepConnectionAlive: a keep-alive 15 s
     /// after the last was answered. The game thread times a client out
@@ -3370,10 +3686,17 @@ impl io_pool::Session for PlayConn {
         if let Some(NetEvent::Packet(_, _, bytes)) = self.deferred.take() {
             self.undrained.taken(bytes);
         }
-        let _ = self
+        if self
             .shared
             .events
-            .send_over_budget(NetEvent::Left(self.conn, reason));
+            .send_over_budget(NetEvent::Left(self.conn, reason))
+            .is_err()
+        {
+            log::warn!(
+                "Horizon: conn {}'s leave was dropped; the hub keeps its guest until a duplicate login replaces it",
+                self.conn
+            );
+        }
         self.shared.closing.fetch_add(1, Ordering::AcqRel);
     }
     fn closed(&mut self) {
@@ -3457,22 +3780,61 @@ struct SharedFrames {
     frames: Mutex<FrameCache>,
     /// [`SHARED_FRAME_BYTES`].
     limit: usize,
+    /// Whether the frames are kept by `chunk_cache`'s policy (age, and a budget shared with the
+    /// chunk encoders') rather than by `limit` alone.
+    adaptive: bool,
+    /// Keep no frame past the moment it is made (`noframes`, a diagnostic).
+    keep_none: bool,
 }
 type FrameKey = (usize, u128, usize);
 /// A frame's contents, made once: whoever asks while another thread
 /// compresses the same body waits for it rather than compressing it again.
 type Frame = Arc<std::sync::OnceLock<Result<Arc<[u8]>, String>>>;
+/// A frame, with what `chunk_cache` counts of it.
+struct FrameEntry {
+    frame: Frame,
+    /// `now_ms` when it was asked for first, and when it was finished.
+    asked: u32,
+    made: u32,
+    hits: u32,
+    /// What compressing it took (µs), and its bytes once made (counted in `bytes`).
+    cost_us: u32,
+    bytes: usize,
+}
 #[derive(Default)]
 struct FrameCache {
-    frames: crate::fast_hash::FxHashMap<FrameKey, Frame>,
+    frames: crate::fast_hash::FxHashMap<FrameKey, FrameEntry>,
     order: std::collections::VecDeque<FrameKey>,
     /// The bytes of the frames made and still here.
     bytes: usize,
 }
+impl FrameCache {
+    /// Drop the oldest frame for `why`.
+    fn pop(&mut self, why: chunk_cache::Why) -> bool {
+        let Some(old) = self.order.pop_front() else {
+            return false;
+        };
+        if let Some(entry) = self.frames.remove(&old) {
+            self.bytes -= entry.bytes;
+            if entry.bytes > 0 {
+                chunk_cache::stats()
+                    .frames
+                    .dropped(why, entry.bytes, entry.hits);
+            }
+        }
+        true
+    }
+}
 impl SharedFrames {
     fn get() -> &'static Self {
         static FRAMES: std::sync::OnceLock<SharedFrames> = std::sync::OnceLock::new();
-        FRAMES.get_or_init(|| Self::new(SHARED_FRAME_BYTES))
+        FRAMES.get_or_init(|| {
+            let policy = chunk_cache::Policy::get();
+            let mut frames = Self::new(SHARED_FRAME_BYTES);
+            frames.adaptive = !policy.legacy;
+            frames.keep_none = !policy.frames;
+            frames
+        })
     }
     fn new(limit: usize) -> Self {
         use std::hash::{BuildHasher, Hasher};
@@ -3488,6 +3850,8 @@ impl SharedFrames {
             secret,
             frames: Mutex::default(),
             limit,
+            adaptive: false,
+            keep_none: false,
         }
     }
     fn cache(&self) -> std::sync::MutexGuard<'_, FrameCache> {
@@ -3498,23 +3862,114 @@ impl SharedFrames {
         let cache = self.cache();
         (cache.frames.len(), cache.bytes)
     }
+    /// Drop the frames nobody has asked for in as long as the policy lets them stay (longer
+    /// while players' views overlap, a moment when they do not), and the oldest while the
+    /// caches hold more than their shared budget.
+    fn evict(&self, cache: &mut FrameCache) {
+        if !self.adaptive {
+            while cache.bytes > self.limit && cache.pop(chunk_cache::Why::Budget) {}
+            // `noframes`, a diagnostic: none kept for later, whatever else the policy is.
+            if self.keep_none {
+                while cache.pop(chunk_cache::Why::Old) {}
+            }
+            return;
+        }
+        let policy = chunk_cache::Policy::get();
+        let ttl = match (policy.frames, chunk_cache::retaining()) {
+            (false, _) => 0,
+            (true, true) => policy.frame_ttl_ms,
+            (true, false) => policy.frame_idle_ttl_ms,
+        };
+        let now = chunk_cache::now_ms();
+        while let Some(front) = cache.order.front() {
+            let old = cache
+                .frames
+                .get(front)
+                .is_some_and(|e| e.bytes > 0 && now.wrapping_sub(e.made.max(e.asked)) > ttl);
+            if !old || !cache.pop(chunk_cache::Why::Old) {
+                break;
+            }
+        }
+        while cache.bytes > 0
+            && chunk_cache::retained_bytes() > chunk_cache::budget()
+            && cache.pop(chunk_cache::Why::Budget)
+        {}
+    }
     /// `frame::contents(body, Some(threshold))`, compressed only when no
     /// connection has sent the same body lately or compresses it now.
-    fn contents(&self, body: &[u8], threshold: usize) -> horizon_protocol::Result<Arc<[u8]>> {
+    fn contents(
+        &self,
+        body: &[u8],
+        threshold: usize,
+        shared: bool,
+    ) -> horizon_protocol::Result<Arc<[u8]>> {
+        let stats = chunk_cache::stats();
+        if self.adaptive && !shared {
+            // Sent to one connection: nobody else will ask for it.
+            let start = Instant::now();
+            let contents = horizon_protocol::frame::contents(body, Some(threshold))?;
+            stats.compressions.fetch_add(1, Ordering::Relaxed);
+            stats
+                .compress_in
+                .fetch_add(body.len() as u64, Ordering::Relaxed);
+            stats
+                .compress_out
+                .fetch_add(contents.len() as u64, Ordering::Relaxed);
+            stats
+                .compress_ns
+                .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            return Ok(contents.into());
+        }
         let hash = xxhash_rust::xxh3::xxh3_128_with_secret(body, &self.secret);
         let key = (body.len(), hash, threshold);
         let (frame, made_here) = {
             let mut cache = self.cache();
-            match cache.frames.get(&key) {
-                Some(frame) => (frame.clone(), false),
+            stats.frames.lookups.fetch_add(1, Ordering::Relaxed);
+            let now = chunk_cache::now_ms();
+            match cache.frames.get_mut(&key) {
+                Some(entry) => {
+                    let frame = entry.frame.clone();
+                    match frame.get() {
+                        Some(Ok(contents)) => {
+                            stats.frames.hit(
+                                contents.len(),
+                                now.wrapping_sub(entry.made),
+                                u64::from(entry.cost_us) * 1000,
+                            );
+                            entry.hits += 1;
+                            // A read keeps it for another while.
+                            entry.asked = now;
+                        }
+                        _ => {
+                            // Another thread is compressing it right now.
+                            stats.frame_waits.fetch_add(1, Ordering::Relaxed);
+                            stats
+                                .frames
+                                .hit(0, 0, u64::from(entry.cost_us.max(1)) * 1000);
+                            entry.hits += 1;
+                        }
+                    }
+                    (frame, false)
+                }
                 None => {
                     let frame = Frame::default();
-                    cache.frames.insert(key, frame.clone());
+                    cache.frames.insert(
+                        key,
+                        FrameEntry {
+                            frame: frame.clone(),
+                            asked: now,
+                            made: now,
+                            hits: 0,
+                            cost_us: 0,
+                            bytes: 0,
+                        },
+                    );
                     cache.order.push_back(key);
                     (frame, true)
                 }
             }
         };
+        let start = Instant::now();
         let contents = frame
             .get_or_init(|| {
                 horizon_protocol::frame::contents(body, Some(threshold))
@@ -3524,25 +3979,48 @@ impl SharedFrames {
             .clone()
             .map_err(horizon_protocol::Error::new)?;
         if made_here {
+            let took = start.elapsed();
+            stats.compressions.fetch_add(1, Ordering::Relaxed);
+            stats
+                .compress_in
+                .fetch_add(body.len() as u64, Ordering::Relaxed);
+            stats
+                .compress_out
+                .fetch_add(contents.len() as u64, Ordering::Relaxed);
+            stats
+                .compress_ns
+                .fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
             let mut cache = self.cache();
             // Unless pushed out while it was being made.
-            if cache
-                .frames
-                .get(&key)
-                .is_some_and(|f| Arc::ptr_eq(f, &frame))
+            if let Some(entry) = cache.frames.get_mut(&key)
+                && Arc::ptr_eq(&entry.frame, &frame)
             {
+                entry.bytes = contents.len();
+                entry.made = chunk_cache::now_ms();
+                entry.asked = entry.made;
+                entry.cost_us = took.as_micros().min(u128::from(u32::MAX)) as u32;
+                stats.frames.stored(contents.len(), took.as_nanos() as u64);
                 cache.bytes += contents.len();
             }
-            while cache.bytes > self.limit
-                && let Some(old) = cache.order.pop_front()
-            {
-                let made = cache.frames.remove(&old);
-                cache.bytes -= made
-                    .and_then(|f| f.get()?.as_ref().ok().map(|c| c.len()))
-                    .unwrap_or(0);
-            }
+            self.evict(&mut cache);
         }
         Ok(contents)
+    }
+}
+
+/// The compression threshold of the last remote (compressed) connection, or -1 when none
+/// has logged in: what [`precompress`] compresses for.
+static REMOTE_THRESHOLD: AtomicI32 = AtomicI32::new(-1);
+
+/// Compress `body` into the shared frames now, on the calling (worker) thread, when a remote
+/// connection has logged in, so the connections' writer threads find it done instead of each
+/// compressing its chunk columns one after another.
+pub(super) fn precompress(body: &[u8]) {
+    let Ok(t) = usize::try_from(REMOTE_THRESHOLD.load(Ordering::Relaxed)) else {
+        return;
+    };
+    if body.len() >= t.max(SHARED_FRAME_MIN) {
+        let _ = SharedFrames::get().contents(body, t, true);
     }
 }
 
@@ -3555,25 +4033,39 @@ pub fn shared_frame_census() -> (usize, usize) {
 /// memory: nobody is on to send them to. A frame being made is still handed to
 /// whoever waits for it.
 pub fn forget_shared_frames() {
-    *SharedFrames::get().cache() = FrameCache::default();
+    let mut cache = SharedFrames::get().cache();
+    while cache.pop(chunk_cache::Why::Other) {}
+    *cache = FrameCache::default();
+}
+
+/// Drop the compressed frames nobody has asked for lately (`SharedFrames::evict`), which only
+/// a new frame does on its own.
+pub fn sweep_shared_frames() {
+    let frames = SharedFrames::get();
+    let mut cache = frames.cache();
+    frames.evict(&mut cache);
 }
 
 /// Frame one packet body into `out`: a large one compressed through
 /// [`SharedFrames`], so a chunk column sent to fifty players is compressed
 /// once, not fifty times. The bytes on the wire are the same.
+///
+/// `shared`: the body goes to several connections (a `Body::Shared`), so its frame is worth
+/// keeping for them; one for a single connection is compressed on its own, nothing hashed or kept.
 pub(super) fn frame_body(
     writer: &mut ConnWriter,
     body: &[u8],
     out: &mut Vec<u8>,
+    shared: bool,
 ) -> horizon_protocol::Result<()> {
     // Renumbered first for a client of an older release; one with no such packet gets nothing, and what a packet
     // brought with it (a boat's wood, an experience orb's value) follows it.
-    // A client of this release takes the body as it is: no allocation per packet.
-    if !writer.serves_older_client() {
-        return frame_one(writer, body, out);
+    // A client of this release no mod rewrites for takes the body as it is: no allocation per packet.
+    if writer.for_client_is_plain() {
+        return frame_one(writer, body, out, shared);
     }
     for body in writer.for_client(body)? {
-        frame_one(writer, &body, out)?;
+        frame_one(writer, &body, out, shared)?;
     }
     Ok(())
 }
@@ -3583,12 +4075,13 @@ fn frame_one(
     writer: &mut ConnWriter,
     body: &[u8],
     out: &mut Vec<u8>,
+    shared: bool,
 ) -> horizon_protocol::Result<()> {
     match writer.framing() {
         horizon_protocol::connection::Framing::Network(Some(t))
             if body.len() >= t.max(SHARED_FRAME_MIN) =>
         {
-            writer.frame_into(&SharedFrames::get().contents(body, t)?, out);
+            writer.frame_into(&SharedFrames::get().contents(body, t, shared)?, out);
         }
         // At `MAX_FRAME` or over, `contents` refuses it before anything is written (a threshold
         // above 2 MiB).
@@ -3610,6 +4103,7 @@ pub(super) fn frame_body_tallied(
     body: &[u8],
     out: &mut Vec<u8>,
     tally: &mut (i64, i64),
+    shared: bool,
 ) -> horizon_protocol::Result<()> {
     if let horizon_protocol::connection::Framing::Network(Some(t)) = writer.framing()
         && body.len() < t
@@ -3620,7 +4114,7 @@ pub(super) fn frame_body_tallied(
         tally.0 += 1;
         return Ok(());
     }
-    frame_body(writer, body, out)
+    frame_body(writer, body, out, shared)
 }
 
 /// The keep-alive clock of a play connection, shared by its network thread
@@ -3638,6 +4132,33 @@ impl KeepAliveWatch {
     fn timed_out(&self) -> bool {
         let answered = u64::try_from(self.alive.load(Ordering::Relaxed)).unwrap_or(0);
         self.start.elapsed() > Duration::from_millis(answered) + 2 * KEEP_ALIVE_EVERY
+    }
+}
+
+#[cfg(test)]
+fn test_play_conn(lan: &crate::lan::Lan, conn: u32, uuid: u128, pending: Option<i64>) -> PlayConn {
+    PlayConn {
+        payload_sender: PlayerSender::disabled(),
+        payload_transport: Transport::empty(),
+        conn,
+        shared: lan.shared.clone(),
+        uuid,
+        name: if uuid == 1 { "Owner" } else { "p" }.to_owned(),
+        required_pack: false,
+        rate: None,
+        watch: Arc::new(KeepAliveWatch {
+            start: Instant::now(),
+            alive: Arc::new(AtomicI64::new(-1)),
+        }),
+        latency: Arc::new(AtomicI32::new(0)),
+        sent_at: pending.map(|id| (id, Instant::now())),
+        next_keep_alive: Instant::now(),
+        counted: None,
+        undrained: Arc::default(),
+        packet_counts: Arc::default(),
+        deferred: None,
+        fences: Vec::new(),
+        far: None,
     }
 }
 
@@ -3662,18 +4183,18 @@ mod tests {
         let ((_a, mut refused), (_b, mut fresh)) = (writer(), writer());
         let long = vec![1u8; MAX_FRAME];
         let mut out = Vec::new();
-        assert!(frame_body(&mut refused, &long, &mut out).is_err());
+        assert!(frame_body(&mut refused, &long, &mut out, true).is_err());
         let mut tally = (0, 0);
-        assert!(frame_body_tallied(&mut refused, &long, &mut out, &mut tally).is_err());
+        assert!(frame_body_tallied(&mut refused, &long, &mut out, &mut tally, true).is_err());
         assert!(out.is_empty());
         assert_eq!(tally, (0, 0));
         // One byte shorter still fits.
         let mut framed = Vec::new();
-        frame_body(&mut writer().1, &long[1..], &mut framed).unwrap();
+        frame_body(&mut writer().1, &long[1..], &mut framed, true).unwrap();
         assert!(!framed.is_empty());
         let (mut after, mut want) = (Vec::new(), Vec::new());
-        frame_body(&mut refused, &[1, 2, 3], &mut after).unwrap();
-        frame_body(&mut fresh, &[1, 2, 3], &mut want).unwrap();
+        frame_body(&mut refused, &[1, 2, 3], &mut after, true).unwrap();
+        frame_body(&mut fresh, &[1, 2, 3], &mut want, true).unwrap();
         assert_eq!(after, want);
     }
 
@@ -4002,6 +4523,39 @@ mod tests {
         assert_eq!(announced, Some(vec!["voicechat:secret".to_owned()]));
     }
 
+    /// handleSelectKnownPacks once the packs were answered finishes a task that is not current,
+    /// which drops the connection: a configuration wait does not decode such lists forever.
+    #[test]
+    fn known_packs_sent_again_during_a_configuration_wait_disconnect() {
+        use horizon_protocol::connection::Pipe;
+        let (client, server) = Pipe::pair();
+        let mut client = Connection::local(client);
+        let mut server = Connection::local(server);
+        let again = cfg::Serverbound::SelectKnownPacks(cfg::SelectKnownPacks { packs: vec![] });
+        client.send(&again.encode()).unwrap();
+        let transport = Transport::empty();
+        let (events, _receiver) = super::super::event_channel_with_capacity(1 << 20);
+        let mut io = ConfigIo::new(&mut server, transport.clone(), events).unwrap();
+        let mut negotiation = horizon_protocol::payload_negotiation::Negotiation::new(
+            transport.local.manifest.clone(),
+        );
+        let mut info = ClientInformation::new(10);
+        let result = accept_code_of_conduct(
+            &mut io,
+            "Be kind.",
+            &mut info,
+            &transport,
+            &mut negotiation,
+            PROMPT_LIMIT,
+        );
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|error| error.contains(UNEXPECTED_TASK)),
+            "{result:?}"
+        );
+    }
+
     /// A client that keeps the connection alive but never answers a prompt (here the code of
     /// conduct) is closed at the prompt's limit, however often it sends.
     #[test]
@@ -4048,6 +4602,47 @@ mod tests {
             );
             assert!(took < Duration::from_secs(2), "{took:?}");
         });
+    }
+
+    /// The queue can pick up a frame just as the server pauses for its own work.
+    /// Force that ordering without having to win a race with a second thread.
+    #[cfg(windows)]
+    #[test]
+    fn a_queued_write_stays_bounded_during_a_configuration_pause() {
+        for (encrypted, normal) in [(false, 30), (true, 30), (false, 3)] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut peer = Connection::from_stream(
+                std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap(),
+            )
+            .unwrap();
+            let mut server = Connection::from_stream(listener.accept().unwrap().0).unwrap();
+            peer.reader
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            if encrypted {
+                peer.enable_encryption(&[7; 16]);
+                server.enable_encryption(&[7; 16]);
+            }
+            let normal = Duration::from_secs(normal);
+            server.writer.set_write_timeout(Some(normal)).unwrap();
+            let mut watch = ConfigurationWatch::start(&server, Duration::from_secs(10)).unwrap();
+            watch.limit_writes(&mut server).unwrap();
+            let mut writer = server.writer.take();
+            for (value, prompt, maximum) in [(1, None, 10), (2, Some(Duration::from_secs(2)), 2)] {
+                watch.pause(prompt);
+                writer.send(&[0, value]).unwrap();
+                assert_eq!(peer.recv().unwrap(), (0, vec![value]));
+                let applied = writer.write_timeout().unwrap().unwrap();
+                assert!(applied <= normal.min(Duration::from_secs(maximum)));
+                watch.resume();
+            }
+            server.writer = writer;
+            assert!(!watch.finish());
+            server.writer.clear_write_limit().unwrap();
+            assert_eq!(server.writer.write_timeout().unwrap(), Some(normal));
+            server.send(&[0, 3]).unwrap();
+            assert_eq!(peer.recv().unwrap(), (0, vec![3]));
+        }
     }
 
     /// A configuration deadline that passed while the configuring thread worked, before the watch
@@ -4240,6 +4835,78 @@ mod tests {
         }
     }
 
+    /// A 26.2 client (protocol 776) compresses from `login_compression` (id 3) on and reads
+    /// `login_finished` (id 2) as 26.2 lays it out: the profile and the session id, nothing after
+    /// (`ClientboundLoginFinishedPacket` of 26.2; 26.4 added an options byte and moved compression
+    /// after the acknowledgement).
+    #[test]
+    fn an_older_client_is_compressed_from_setup_on_and_sent_its_own_login_finished() {
+        use std::io::{Read, Write};
+        let lan = crate::lan::Lan::start_with(
+            Arc::new(SyncData::empty()),
+            crate::lan::NetConfig {
+                listen: false,
+                accept_older_clients: true,
+                compression_threshold: 256,
+                ..crate::lan::NetConfig::loopback(0, "Older clients".into(), 8)
+            },
+        )
+        .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, peer) = listener.accept().unwrap();
+        let shared = lan.shared.clone();
+        let worker = std::thread::spawn(move || {
+            let c = Connection::from_stream(server).unwrap();
+            let _ = super::serve_connection(c, peer, shared, None);
+        });
+        let frame = |body: Vec<u8>| {
+            let mut w = horizon_protocol::buf::Writer::new();
+            w.varint(body.len() as i32);
+            w.bytes(&body);
+            w.data
+        };
+        let mut handshake = horizon_protocol::buf::Writer::new();
+        handshake.varint(0);
+        handshake.varint(776);
+        handshake.string("127.0.0.1");
+        handshake.u16(25565);
+        handshake.varint(2);
+        let mut hello = horizon_protocol::buf::Writer::new();
+        hello.varint(0);
+        hello.string("Old");
+        hello.uuid(offline_uuid("Old"));
+        client.write_all(&frame(handshake.data)).unwrap();
+        client.write_all(&frame(hello.data)).unwrap();
+        let mut read_frame = || {
+            let mut length = 0usize;
+            for shift in (0..35).step_by(7) {
+                let mut byte = [0u8];
+                client.read_exact(&mut byte).unwrap();
+                length |= usize::from(byte[0] & 0x7f) << shift;
+                if byte[0] & 0x80 == 0 {
+                    break;
+                }
+            }
+            let mut body = vec![0; length];
+            client.read_exact(&mut body).unwrap();
+            body
+        };
+        // Uncompressed: id 3 and the threshold 256 as a VarInt.
+        assert_eq!(read_frame(), [3, 0x80, 0x02]);
+        // Compressed framing: data length 0 (under the threshold, sent as is), then the packet.
+        let mut expected = horizon_protocol::buf::Writer::new();
+        expected.varint(0);
+        expected.varint(2);
+        expected.uuid(offline_uuid("Old"));
+        expected.string("Old");
+        expected.varint(0);
+        expected.uuid(offline_uuid("Old"));
+        assert_eq!(read_frame(), expected.data);
+        drop(client);
+        worker.join().unwrap();
+    }
+
     /// Having tables for Horizon to join an old server does not make the reverse direction supported.
     #[test]
     fn nbt_item_clients_are_refused_even_when_older_clients_are_enabled() {
@@ -4312,7 +4979,7 @@ mod tests {
         loop {
             let (id, payload) = c.recv().unwrap();
             match login::Clientbound::decode(id, &payload).unwrap() {
-                login::Clientbound::Compression(p) => c.set_compression(p.threshold),
+                login::Clientbound::SetupCompression(_) => {}
                 login::Clientbound::LoginFinished(p) => return p.profile,
                 other => panic!("unexpected login packet {other:?}"),
             }
@@ -4344,7 +5011,7 @@ mod tests {
         loop {
             let (id, payload) = c.recv().unwrap();
             match login::Clientbound::decode(id, &payload).unwrap() {
-                login::Clientbound::Compression(p) => c.set_compression(p.threshold),
+                login::Clientbound::SetupCompression(_) => {}
                 login::Clientbound::LoginFinished(_) => return Ok(()),
                 login::Clientbound::Disconnect(d) => return Err(d.reason_json),
                 other => panic!("unexpected login packet {other:?}"),
@@ -4978,7 +5645,7 @@ mod tests {
         loop {
             let (id, payload) = c.recv().unwrap();
             match login::Clientbound::decode(id, &payload).unwrap() {
-                login::Clientbound::Compression(p) => c.set_compression(p.threshold),
+                login::Clientbound::SetupCompression(_) => {}
                 login::Clientbound::LoginFinished(_) => break,
                 other => panic!("unexpected login packet {other:?}"),
             }
@@ -5254,6 +5921,50 @@ mod tests {
         assert!(!Body::shared(vec![7]).marked(false).is_from_mod());
     }
 
+    /// A watched id inside a `send_many` batch starts staging like a lone send: the whole batch
+    /// waits for the ruling in order. A batch without watched ids goes out untouched.
+    #[test]
+    fn send_many_stages_watched_packets_in_order() {
+        let (tx, rx) = channel();
+        let sender = PlayerSender::new(tx, Arc::default());
+        let _watch = crate::lan::outgoing_watch::test_lock();
+        crate::lan::outgoing_watch::watch(&[125], true);
+        let next = || unpack(rx.recv_timeout(Duration::from_secs(10)).unwrap());
+        {
+            let _holding = Holding::start();
+            // No watched id: nothing is staged.
+            sender.send_many([vec![7u8], vec![8]]);
+            sender.send_many(Vec::<Vec<u8>>::new());
+        }
+        flush_all([&sender]);
+        assert_eq!(next(), [vec![7], vec![8]]);
+        assert!(!sender.staging());
+        {
+            let _holding = Holding::start();
+            // The watched id sits in the middle; the packets before and after it wait too.
+            sender.send_many([vec![1u8], vec![125, 9], vec![2], vec![126, 3]]);
+        }
+        flush_all([&sender]);
+        assert!(sender.staging());
+        assert!(rx.try_recv().is_err());
+        let staged = sender.take_staged();
+        assert_eq!(
+            staged.iter().map(|b| b.to_vec()).collect::<Vec<_>>(),
+            [vec![1u8], vec![125, 9], vec![2], vec![126, 3]]
+        );
+        sender.release_ruled(staged.into_iter().map(|b| (b, Ruling::Keep)));
+        assert_eq!(next(), [vec![1], vec![125, 9], vec![2], vec![126, 3]]);
+        assert!(!sender.staging());
+        // The connection sends batches as before once nothing is watched.
+        crate::lan::outgoing_watch::watch(&[125], false);
+        {
+            let _holding = Holding::start();
+            sender.send_many([vec![4u8], vec![125, 5]]);
+        }
+        flush_all([&sender]);
+        assert_eq!(next(), [vec![4], vec![125, 5]]);
+    }
+
     #[test]
     fn a_disconnect_hands_over_staged_packets_first() {
         let (tx, rx) = channel();
@@ -5275,7 +5986,7 @@ mod tests {
         let mut b = a.clone();
         b[20_000] ^= 1;
         for (body, threshold) in [(&a, 256), (&b, 256), (&a, 256), (&a, 64), (&b, 256)] {
-            let shared = frames.contents(body, threshold).unwrap();
+            let shared = frames.contents(body, threshold, true).unwrap();
             assert_eq!(*shared, *frame::contents(body, Some(threshold)).unwrap());
         }
         // One frame per body and threshold.
@@ -5294,7 +6005,7 @@ mod tests {
                 .map(|_| {
                     scope.spawn(|| {
                         start.wait();
-                        frames.contents(&body, 256).unwrap()
+                        frames.contents(&body, 256, true).unwrap()
                     })
                 })
                 .collect();
@@ -5306,15 +6017,42 @@ mod tests {
         assert_eq!(cache.bytes, made[0].len());
     }
 
+    /// With the policy in charge, a frame nobody asks for goes after its time, the idle one
+    /// short, and the frame is the same bytes as one made on its own.
+    #[test]
+    fn adaptive_shared_frames_age_out_what_nobody_asks_for() {
+        let mut frames = SharedFrames::new(usize::MAX);
+        frames.adaptive = true;
+        let want = SharedFrames::new(usize::MAX)
+            .contents(&[3; 9000], 256, true)
+            .unwrap();
+        assert_eq!(frames.contents(&[3; 9000], 256, true).unwrap(), want);
+        frames.contents(&[4; 9000], 256, true).unwrap();
+        {
+            let mut cache = frames.cache();
+            assert_eq!(cache.frames.len(), 2);
+            // A day without being asked for.
+            for entry in cache.frames.values_mut() {
+                entry.made = entry.made.wrapping_sub(86_400_000);
+                entry.asked = entry.made;
+            }
+            frames.evict(&mut cache);
+            assert!(cache.frames.is_empty() && cache.order.is_empty());
+            assert_eq!(cache.bytes, 0);
+        }
+        // Made again when asked again.
+        assert_eq!(frames.contents(&[3; 9000], 256, true).unwrap(), want);
+    }
+
     #[test]
     fn shared_frames_keep_the_newest_within_their_limit() {
         let first = SharedFrames::new(0)
-            .contents(&[1; 9000], 256)
+            .contents(&[1; 9000], 256, true)
             .unwrap()
             .len();
         let frames = SharedFrames::new(first * 2);
         for n in 0..5u8 {
-            frames.contents(&[n; 9000], 256).unwrap();
+            frames.contents(&[n; 9000], 256, true).unwrap();
         }
         let cache = frames.frames.lock().unwrap();
         assert!((1..=2).contains(&cache.frames.len()));
@@ -5324,7 +6062,7 @@ mod tests {
             cache
                 .frames
                 .values()
-                .map(|f| f.get().unwrap().as_ref().unwrap().len())
+                .map(|f| f.frame.get().unwrap().as_ref().unwrap().len())
                 .sum::<usize>()
         );
         assert!(cache.bytes <= first * 2);
@@ -5369,28 +6107,7 @@ mod tests {
             ..crate::lan::NetConfig::loopback(0, "Sequence".into(), 8)
         };
         let lan = crate::lan::Lan::start_with(Arc::new(SyncData::empty()), config).unwrap();
-        let mut c = PlayConn {
-            payload_sender: PlayerSender::disabled(),
-            payload_transport: Transport::empty(),
-            conn: 1,
-            shared: lan.shared.clone(),
-            uuid: 2,
-            name: "p".to_owned(),
-            required_pack: false,
-            rate: None,
-            watch: Arc::new(KeepAliveWatch {
-                start: Instant::now(),
-                alive: Arc::new(AtomicI64::new(-1)),
-            }),
-            latency: Arc::new(AtomicI32::new(0)),
-            sent_at: None,
-            next_keep_alive: Instant::now(),
-            counted: None,
-            undrained: Arc::default(),
-            packet_counts: Arc::default(),
-            deferred: None,
-            far: None,
-        };
+        let mut c = test_play_conn(&lan, 1, 2, None);
         // The bodies after the packets' one-byte VarInt ids.
         let packets = |sequence: i32| {
             [
@@ -5467,28 +6184,10 @@ mod tests {
         let tap = Arc::new(Tap::default());
         let seat = service.front().seat(1, tap.clone());
         // A level with no far terrain, so that a request is refused on the spot.
-        seat.settle([0.0; 3], "minecraft:overworld", None);
+        seat.settle([0.0; 3], "minecraft:overworld", None, None);
         let mut c = PlayConn {
-            payload_sender: PlayerSender::disabled(),
-            payload_transport: Transport::empty(),
-            conn: 1,
-            shared: lan.shared.clone(),
-            uuid: 2,
-            name: "p".to_owned(),
-            required_pack: false,
-            rate: None,
-            watch: Arc::new(KeepAliveWatch {
-                start: Instant::now(),
-                alive: Arc::new(AtomicI64::new(-1)),
-            }),
-            latency: Arc::new(AtomicI32::new(0)),
-            sent_at: None,
-            next_keep_alive: Instant::now(),
-            counted: None,
-            undrained: Arc::default(),
-            packet_counts: Arc::default(),
-            deferred: None,
             far: Some(seat),
+            ..test_play_conn(&lan, 1, 2, None)
         };
         let lod = |data: Vec<u8>| {
             let packet = play::Serverbound::CustomPayload(cfg::CustomPayload {
@@ -5656,28 +6355,7 @@ mod tests {
             ..crate::lan::NetConfig::loopback(0, "KeepAlive".into(), 8)
         };
         let lan = crate::lan::Lan::start_with(Arc::new(SyncData::empty()), config).unwrap();
-        let conn = |uuid: u128, pending: Option<i64>| PlayConn {
-            payload_sender: PlayerSender::disabled(),
-            payload_transport: Transport::empty(),
-            conn: 1,
-            shared: lan.shared.clone(),
-            uuid,
-            name: if uuid == 1 { "Owner" } else { "p" }.to_owned(),
-            required_pack: false,
-            rate: None,
-            watch: Arc::new(KeepAliveWatch {
-                start: Instant::now(),
-                alive: Arc::new(AtomicI64::new(-1)),
-            }),
-            latency: Arc::new(AtomicI32::new(0)),
-            sent_at: pending.map(|id| (id, Instant::now())),
-            next_keep_alive: Instant::now(),
-            counted: None,
-            undrained: Arc::default(),
-            packet_counts: Arc::default(),
-            deferred: None,
-            far: None,
-        };
+        let conn = |uuid: u128, pending: Option<i64>| test_play_conn(&lan, 1, uuid, pending);
         let answer = |c: &mut PlayConn, id: i64| c.packet(KEEP_ALIVE, id.to_be_bytes().to_vec());
         // The pending one: accepted.
         let mut c = conn(2, Some(7));
@@ -5696,6 +6374,13 @@ mod tests {
         let mut c = conn(1, Some(7));
         assert!(matches!(answer(&mut c, 8), Verdict::Go));
         assert_eq!(c.watch.alive.load(Ordering::Relaxed), -1);
+        // keepConnectionAlive: a due keep-alive goes to another player, never to the owner.
+        let mut c = conn(2, None);
+        assert!(c.payload_tick(Instant::now()).is_some());
+        assert!(c.sent_at.is_some());
+        let mut c = conn(1, None);
+        assert!(c.payload_tick(Instant::now()).is_none());
+        assert!(c.sent_at.is_none());
     }
 
     /// `ServerCommonPacketListenerImpl.handleCookieResponse`: the server asks for no cookie, so a
@@ -5712,28 +6397,7 @@ mod tests {
             ..crate::lan::NetConfig::loopback(0, "Cookie".into(), 8)
         };
         let lan = crate::lan::Lan::start_with(Arc::new(SyncData::empty()), config).unwrap();
-        let conn = |uuid: u128| PlayConn {
-            payload_sender: PlayerSender::disabled(),
-            payload_transport: Transport::empty(),
-            conn: 1,
-            shared: lan.shared.clone(),
-            uuid,
-            name: if uuid == 1 { "Owner" } else { "p" }.to_owned(),
-            required_pack: false,
-            rate: None,
-            watch: Arc::new(KeepAliveWatch {
-                start: Instant::now(),
-                alive: Arc::new(AtomicI64::new(-1)),
-            }),
-            latency: Arc::new(AtomicI32::new(0)),
-            sent_at: None,
-            next_keep_alive: Instant::now(),
-            counted: None,
-            undrained: Arc::default(),
-            packet_counts: Arc::default(),
-            deferred: None,
-            far: None,
-        };
+        let conn = |uuid: u128| test_play_conn(&lan, 1, uuid, None);
         // The body after the packet's one-byte VarInt id.
         let response = play::Serverbound::CookieResponse(cfg::CookieResponse {
             key: "minecraft:test".into(),
@@ -5816,13 +6480,15 @@ mod outgoing_budget_tests {
             ),
             wire: None,
             datapack_offer: None,
+            data_map_generation: Arc::default(),
             announced: Arc::default(),
             viewed_levels: Default::default(),
             menu_extra_rev: 0,
+            chunk_holds: None,
             packet_counts: Arc::default(),
             connect: None,
             older_client: None,
-            far: Arc::default(),
+            info: Arc::default(),
         }
     }
     #[test]
@@ -5884,6 +6550,88 @@ mod outgoing_budget_tests {
         assert_eq!(out[3], vec![4]);
         assert!(out[2].ends_with(&[77, 88]), "the payload is third: {out:?}");
         assert!(!sender.staging());
+    }
+    /// A payload published behind a held multi-packet run goes out behind the whole run, not
+    /// inside it: publishing counts held bodies, taking the run unpacks it into packets, and
+    /// the payload's place is remapped to packets as it is taken.
+    #[test]
+    fn a_payload_published_behind_a_held_run_stays_behind_the_whole_run() {
+        let (sender, queued) = PlayerSender::payload_executor_test_sender(Transport::empty());
+        let _watch = crate::lan::outgoing_watch::test_lock();
+        crate::lan::outgoing_watch::watch(&[120], true);
+        // The watched packet starts staging; the run behind it is held whole.
+        sender.send(vec![120, 1]);
+        crate::lan::outgoing_watch::watch(&[120], false);
+        assert!(sender.staging());
+        let mut buf = crate::lan::body::RunBuf::default();
+        for packet in [vec![10, 1], vec![11, 2], vec![12, 3]] {
+            buf.push(&packet);
+        }
+        let buf = Arc::new(buf);
+        sender.send_many([crate::lan::body::Run::new(&buf, 0, 3).into_body()]);
+        assert_eq!(
+            sender.held_bodies().len(),
+            2,
+            "the watched packet and the whole run"
+        );
+        let id = PayloadId("test:raw".into());
+        sender
+            .prepare_payload(vec![77, 88], &id)
+            .unwrap()
+            .publish()
+            .unwrap();
+        assert!(queued().is_empty());
+        let staged = sender.take_staged();
+        assert_eq!(
+            staged
+                .iter()
+                .map(|b| b.clone().into_vec())
+                .collect::<Vec<_>>(),
+            [vec![120, 1], vec![10, 1], vec![11, 2], vec![12, 3]],
+            "the run is taken as its packets"
+        );
+        sender.release_ruled(staged.into_iter().map(|body| (body, Ruling::Keep)));
+        let out = queued();
+        assert_eq!(out.len(), 5, "{out:?}");
+        assert_eq!(out[0], vec![120, 1]);
+        assert_eq!(out[1], vec![10, 1]);
+        assert_eq!(out[2], vec![11, 2]);
+        assert_eq!(out[3], vec![12, 3]);
+        assert!(
+            out[4].ends_with(&[77, 88]),
+            "the payload is behind the whole run: {out:?}"
+        );
+        assert!(!sender.staging());
+    }
+    /// A held run whose packets do not fit the budget when taken is dropped whole instead of
+    /// handed out uncharged: a ruling cancelling one of its packets would otherwise refund
+    /// a charge that was never taken and wrap `pending`.
+    #[test]
+    fn a_run_that_does_not_fit_when_taken_is_dropped_uncharged() {
+        let s = sender(Framing::Network(None));
+        let _hold = Holding::start();
+        let mut buf = crate::lan::body::RunBuf::default();
+        for i in 0..20u8 {
+            buf.push(&[10 + i, i]);
+        }
+        let buf = Arc::new(buf);
+        s.send_many([crate::lan::body::Run::new(&buf, 0, 20).into_body()]);
+        let run_cost = io_pool::charge(s.held_bodies()[0].retained());
+        s.pending.store(io_pool::MAX_PENDING, Ordering::Relaxed);
+        let staged = s.take_staged();
+        assert!(
+            staged.is_empty(),
+            "the unpacked packets were not handed out"
+        );
+        assert_eq!(
+            s.pending.load(Ordering::Relaxed),
+            io_pool::MAX_PENDING - run_cost,
+            "only the run's own charge was handed back"
+        );
+        assert!(
+            !outbox(&s).alive(),
+            "the failed reservation closed the connection"
+        );
     }
     #[test]
     fn empty_prepared_journal_records_are_bounded_and_fully_refunded() {
@@ -6065,6 +6813,28 @@ mod outgoing_budget_tests {
         assert_eq!(s.pending.load(Ordering::Relaxed), io_pool::MAX_PENDING - 1);
         assert!(!outbox(&s).alive(), "past the budget the connection closes");
     }
+
+    /// A held `send_many` with a body of a watched id starts staging, as one body at a time does; one
+    /// without does not.
+    #[test]
+    fn a_held_send_many_of_a_watched_id_stages_in_bulk() {
+        let _watch = crate::lan::outgoing_watch::test_lock();
+        let run = |bodies: &[Vec<u8>]| {
+            let s = sender(Framing::Network(None));
+            let _hold = Holding::start();
+            s.send_many(bodies.iter().cloned());
+            (s.staging(), s.held_bodies())
+        };
+        let watched = [vec![1u8], vec![119, 5], vec![3]];
+        let plain = [vec![1u8], vec![118, 5], vec![3]];
+        crate::lan::outgoing_watch::watch_for("send-many-test", &[119], true);
+        let (staged, held) = run(&watched);
+        let (unstaged, _) = run(&plain);
+        crate::lan::outgoing_watch::watch_for("send-many-test", &[119], false);
+        assert!(staged, "a watched body stages");
+        assert!(!unstaged, "nothing watched, nothing staged");
+        assert_eq!(held, watched);
+    }
 }
 
 #[cfg(test)]
@@ -6184,29 +6954,7 @@ mod handshake_hook_tests {
         let filler = NetEvent::Left(99, String::with_capacity((96 << 20) - 4096));
         lan.shared.events.send(filler).unwrap();
 
-        let undrained = Arc::new(Undrained::default());
-        let mut c = PlayConn {
-            payload_sender: PlayerSender::disabled(),
-            payload_transport: Transport::empty(),
-            conn: 7,
-            shared: lan.shared.clone(),
-            uuid: 7,
-            name: "p".to_owned(),
-            required_pack: false,
-            rate: None,
-            watch: Arc::new(KeepAliveWatch {
-                start: Instant::now(),
-                alive: Arc::new(AtomicI64::new(-1)),
-            }),
-            latency: Arc::new(AtomicI32::new(0)),
-            sent_at: None,
-            next_keep_alive: Instant::now(),
-            counted: None,
-            undrained: undrained.clone(),
-            packet_counts: Arc::default(),
-            deferred: None,
-            far: None,
-        };
+        let mut c = test_play_conn(&lan, 7, 7, None);
         let encoded = play::Serverbound::AcceptTeleportation(play::AcceptTeleportation {
             id: 42,
             x: 0.0,
@@ -6236,6 +6984,27 @@ mod handshake_hook_tests {
         )));
     }
 
+    /// A decoded packet charged past the whole ingress budget can never be queued: it closes the
+    /// connection instead of being held (with its memory) until the keep-alive timeout.
+    #[test]
+    fn play_conn_closes_on_an_event_larger_than_the_ingress_budget() {
+        use io_pool::Verdict;
+        let lan = lan();
+        let mut c = test_play_conn(&lan, 9, 9, None);
+        let undrained = c.undrained.clone();
+        // Reserved, never written: the charge is the capacity, not touched pages.
+        let huge = play::Serverbound::Unknown(999, Vec::with_capacity(96 << 20));
+        assert!(undrained.handed(5));
+        let event = NetEvent::Packet(9, Box::new(huge), 5);
+        assert!(!lan.shared.events.fits(&event));
+        let refused = lan.shared.events.send(event).unwrap_err();
+        assert_eq!(refused.reason, crate::net::ingress::Refusal::Pressure);
+        assert!(matches!(c.refused(refused), Verdict::Close(_)));
+        assert!(c.deferred.is_none());
+        assert_eq!(undrained.packets.load(Ordering::Acquire), 0);
+        assert_eq!(undrained.bytes.load(Ordering::Acquire), 0);
+    }
+
     #[test]
     fn play_conn_left_sends_over_budget_and_releases_deferred_undrained_bytes() {
         use io_pool::{Session, Verdict};
@@ -6243,29 +7012,8 @@ mod handshake_hook_tests {
         let filler = NetEvent::Left(99, String::with_capacity((96 << 20) - 4096));
         lan.shared.events.send(filler).unwrap();
 
-        let undrained = Arc::new(Undrained::default());
-        let mut c = PlayConn {
-            payload_sender: PlayerSender::disabled(),
-            payload_transport: Transport::empty(),
-            conn: 8,
-            shared: lan.shared.clone(),
-            uuid: 8,
-            name: "p".to_owned(),
-            required_pack: false,
-            rate: None,
-            watch: Arc::new(KeepAliveWatch {
-                start: Instant::now(),
-                alive: Arc::new(AtomicI64::new(-1)),
-            }),
-            latency: Arc::new(AtomicI32::new(0)),
-            sent_at: None,
-            next_keep_alive: Instant::now(),
-            counted: None,
-            undrained: undrained.clone(),
-            packet_counts: Arc::default(),
-            deferred: None,
-            far: None,
-        };
+        let mut c = test_play_conn(&lan, 8, 8, None);
+        let undrained = c.undrained.clone();
         let encoded = play::Serverbound::AcceptTeleportation(play::AcceptTeleportation {
             id: 1,
             x: 0.0,

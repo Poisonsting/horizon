@@ -8,13 +8,16 @@ use crate::game::*;
 use horizon_client::motion::PlayerMotion;
 use std::sync::Arc;
 
-fn game() -> Game<'static> {
-    game_with(None)
+fn game<'a>(resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>) -> Game<'a> {
+    game_with(None, resources)
 }
 
 /// A game over the prepared resources, with `providers` (a data-pack folder)
 /// as its context providers when one is given.
-fn game_with(providers: Option<&std::path::Path>) -> Game<'static> {
+fn game_with<'a>(
+    providers: Option<&std::path::Path>,
+    resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>,
+) -> Game<'a> {
     let root = std::path::PathBuf::from(
         std::env::var_os("HORIZON_TEST_RESOURCES")
             .expect("set HORIZON_TEST_RESOURCES to prepared resources"),
@@ -44,7 +47,7 @@ fn game_with(providers: Option<&std::path::Path>) -> Game<'static> {
     let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
     options.resources = root.clone();
     options.execution_role = execution_role::ExecutionRole::IntegratedServer;
-    let res: &'static _ = Box::leak(Box::new(loaded.resources));
+    let res = resources.insert(loaded.resources);
     let mut game = Game::new(
         res,
         loaded.pack,
@@ -66,21 +69,40 @@ fn game_with(providers: Option<&std::path::Path>) -> Game<'static> {
     game
 }
 
-/// Runs `command`: whether it succeeded and what the issuer was told.
-fn run(game: &mut Game<'_>, command: &str) -> (bool, Vec<String>) {
+/// Runs `command`: whether it succeeded and the messages its issuer was told.
+fn run(game: &mut Game<'_>, command: &str) -> (bool, Vec<horizon_client::text::Text>) {
     game.chat_capture = Some(Vec::new());
     let ok = game.run_command(command);
-    let said = game.chat_capture.take().unwrap_or_default();
-    (
-        ok,
-        said.iter().map(horizon_client::text::Text::plain).collect(),
-    )
+    (ok, game.chat_capture.take().unwrap_or_default())
 }
 
-/// The one line a command told its issuer.
-fn only(said: &[String]) -> &str {
+/// The translation key and the first argument of the one message a command told its issuer, as
+/// the client gets them: no language is loaded here to put them into words.
+fn only(said: &[horizon_client::text::Text]) -> (String, String) {
+    fn told(message: &serde_json::Value) -> Option<(String, String)> {
+        if let Some(key) = message["translate"].as_str() {
+            let value = &message["with"][0];
+            let value = match value.as_i64() {
+                Some(number) => number.to_string(),
+                None => value
+                    .as_str()
+                    .or_else(|| value["text"].as_str())?
+                    .to_owned(),
+            };
+            return Some((key.to_owned(), value));
+        }
+        message["extra"].as_array()?.iter().find_map(told)
+    }
     assert_eq!(said.len(), 1, "{said:?}");
-    &said[0]
+    told(&said[0].component()).unwrap_or_else(|| panic!("no translated message in {said:?}"))
+}
+
+/// `ComputeCommand`'s message for an exact `value` of an inline provider.
+fn exact(value: &str) -> (String, String) {
+    (
+        "command.compute.result.unnamed.exact".to_owned(),
+        value.to_owned(),
+    )
 }
 
 /// `ConditionalValue` picks `on_true` or `on_false` from its condition, whose
@@ -89,7 +111,8 @@ fn only(said: &[String]) -> &str {
 #[test]
 #[ignore = "daily"]
 fn a_conditional_reads_its_random_chance_provider() {
-    let mut game = game();
+    let mut resources = None;
+    let mut game = game(&mut resources);
     let conditional = |chance: &str| {
         format!(
             r#"compute default integer {{type:"minecraft:conditional",condition:{{type:"minecraft:random_chance",chance:{chance}}},on_true:5,on_false:7}}"#
@@ -101,19 +124,19 @@ fn a_conditional_reads_its_random_chance_provider() {
             &conditional(r#"{type:"minecraft:constant",value:1.0}"#),
         );
         assert!(ok, "{said:?}");
-        assert_eq!(only(&said), "Number provider returned value 5");
+        assert_eq!(only(&said), exact("5"));
         let (ok, said) = run(
             &mut game,
             &conditional(r#"{type:"minecraft:constant",value:0.0}"#),
         );
         assert!(ok, "{said:?}");
-        assert_eq!(only(&said), "Number provider returned value 7");
+        assert_eq!(only(&said), exact("7"));
         let (ok, said) = run(
             &mut game,
             &conditional(r#"{type:"minecraft:div",left:1,right:0}"#),
         );
         assert!(ok, "{said:?}");
-        assert_eq!(only(&said), "Number provider returned value 7");
+        assert_eq!(only(&said), exact("7"));
     }
 }
 
@@ -123,7 +146,8 @@ fn a_conditional_reads_its_random_chance_provider() {
 #[test]
 #[ignore = "daily"]
 fn a_non_finite_binomial_probability_fails_the_command() {
-    let mut game = game();
+    let mut resources = None;
+    let mut game = game(&mut resources);
     let binomial =
         |p: &str| format!(r#"compute default integer {{type:"minecraft:binomial",n:3,p:{p}}}"#);
     let (ok, said) = run(
@@ -131,13 +155,13 @@ fn a_non_finite_binomial_probability_fails_the_command() {
         &binomial(r#"{type:"minecraft:constant",value:1.0}"#),
     );
     assert!(ok, "{said:?}");
-    assert_eq!(only(&said), "Number provider returned value 3");
+    assert_eq!(only(&said), exact("3"));
     let (ok, said) = run(
         &mut game,
         &binomial(r#"{type:"minecraft:constant",value:0.0}"#),
     );
     assert!(ok, "{said:?}");
-    assert_eq!(only(&said), "Number provider returned value 0");
+    assert_eq!(only(&said), exact("0"));
     let (ok, said) = run(
         &mut game,
         &binomial(r#"{type:"minecraft:div",left:1,right:0}"#),
@@ -145,7 +169,10 @@ fn a_non_finite_binomial_probability_fails_the_command() {
     assert!(!ok, "vanilla throws ArithmeticException: {said:?}");
     assert_eq!(
         only(&said),
-        "Number provider returned invalid value (Invalid value: Infinity)"
+        (
+            "command.compute.result.unnamed.invalid".to_owned(),
+            "Invalid value: Infinity".to_owned()
+        )
     );
 }
 
@@ -174,12 +201,13 @@ fn self_referencing_providers() -> std::path::PathBuf {
 #[ignore = "daily"]
 fn a_self_referencing_random_chance_provider_stops_at_the_depth_guard() {
     let providers = self_referencing_providers();
-    let mut game = game_with(Some(&providers));
+    let mut resources = None;
+    let mut game = game_with(Some(&providers), &mut resources);
     std::fs::remove_dir_all(&providers).unwrap();
     let (ok, said) = run(
         &mut game,
         r#"compute default integer {type:"minecraft:conditional",condition:{type:"minecraft:random_chance",chance:"minecraft:loop"},on_true:5,on_false:7}"#,
     );
     assert!(ok, "{said:?}");
-    assert_eq!(only(&said), "Number provider returned value 7");
+    assert_eq!(only(&said), exact("7"));
 }

@@ -11,7 +11,7 @@ horizon-ctl memory            # one JSON object, from the running game
 horizon-ctl memory > a.json   # keep it to compare with a later one
 ```
 
-The reply is built in `crates/horizon-client/src/game/memory.rs`. Sizes are MiB with one decimal and end in `_mb`.
+The reply is built in `crates/horizon-client/src/game/runtime/memory.rs`. Sizes are MiB with one decimal and end in `_mb`.
 
 | Key | What it counts |
 | --- | --- |
@@ -81,13 +81,13 @@ On the game, three alternating runs of `--benchmark standard` with and without t
 
 ## Who allocated it: the heap census
 
-`alloc-census` replaces the global allocator with `horizon_threads::CensusAllocator`, which also counts like `alloc-count`: mimalloc with a 16-byte header in front of each block (more for alignments above 16). The last four bytes of the header hold the block's tag, and `LIVE[tag]` is a relaxed atomic that every allocation adds to and every free subtracts from. `horizon-ctl memory` then lists `heap_by_tag_mb`, the 60 largest tags, as `["tag", mb]` rows.
+`alloc-census` replaces the global allocator with `horizon_threads::CensusAllocator`, which also counts like `alloc-count`: mimalloc with a 16-byte header in front of each block (more for alignments above 16). The last four bytes of the header hold the block's tag, and `LIVE[tag]` is a relaxed atomic that every allocation adds to and every free subtracts from. `horizon-ctl memory` lists every tag returned by the census in `heap_by_tag_mb` as `["tag", mb]` rows, largest first.
 
 Build it and read it:
 
 ```sh
 cargo build --profile fast -p horizon-game --features alloc-census
-target/fast/horizon-client --resources .local/horizon-client/26.3 --world T &
+target/fast/horizon-client --resources .local/horizon-client/26.4.1 --world T &
 target/fast/horizon-ctl memory | jq '.heap_by_tag_mb'
 ```
 
@@ -144,5 +144,5 @@ See [Graphics](graphics.md) for how the spans are used to chase a slow frame.
 
 ```sh
 cargo build --profile fast -p horizon-game --features system-allocator
-heaptrack target/fast/horizon-client --resources .local/horizon-client/26.3 --world T
+heaptrack target/fast/horizon-client --resources .local/horizon-client/26.4.1 --world T
 ```

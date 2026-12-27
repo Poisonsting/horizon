@@ -1,8 +1,11 @@
+import contextlib
+import io
 import shutil
 import subprocess
 import unittest
 from unittest import mock
 
+from tools import check_changed
 from tools.ci.test_scope import NOT_READS, READERS, SCANNED, Workspace, cargo_metadata, flags, reads, under
 
 
@@ -10,7 +13,7 @@ def package(name, folder, *dependencies, source=None):
     return {
         "name": name,
         "manifest_path": f"/repo/{folder}/Cargo.toml",
-        "targets": [{"src_path": f"/repo/{source or folder + '/src'}/lib.rs"}],
+        "targets": [{"kind": ["lib"], "src_path": f"/repo/{source or folder + '/src'}/lib.rs"}],
         "dependencies": [{"name": dependency} for dependency in dependencies],
     }
 
@@ -72,6 +75,40 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(flags(set()), "packages=")
 
 
+class CheckChangedTests(unittest.TestCase):
+    def test_only_documentation_with_a_declared_reader_runs_checks(self):
+        ctl = package("horizon-ctl", "crates/horizon-ctl")
+        ctl["targets"] = [{"kind": ["bin"], "src_path": "/repo/crates/horizon-ctl/src/main.rs"}]
+        metadata = {
+            "workspace_root": "/repo",
+            "packages": [
+                ctl,
+                package("horizon-client", "crates/horizon-client"),
+                package("horizon-client-lib", "crates/horizon-client-lib", source="crates/horizon-client/src"),
+                package("other", "crates/other"),
+            ],
+        }
+        for path, should_check in (
+            ("docs/horizon-ctl-commands.md", True),
+            ("docs/setup.md", False),
+            ("tools/example_helper.py", False),
+        ):
+            with self.subTest(path=path), mock.patch("sys.argv", ["check_changed.py", "--dry-run"]), \
+                    mock.patch.object(check_changed, "local_changes", return_value=("a" * 40, [path])), \
+                    mock.patch.object(check_changed.test_scope, "cargo_metadata", return_value=metadata) as cargo, \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(check_changed.main(), 0)
+                if should_check:
+                    cargo.assert_called_once_with()
+                    self.assertIn("$ cargo fmt -p horizon-ctl -- --check\n", output.getvalue())
+                    self.assertIn("$ cargo clippy -p horizon-ctl --all-targets --locked -- -D warnings\n",
+                                  output.getvalue())
+                    self.assertIn("$ cargo test --locked -p horizon-ctl --bins --tests\n", output.getvalue())
+                else:
+                    cargo.assert_not_called()
+                    self.assertEqual(output.getvalue(), "No Rust change: nothing to check.\n")
+
+
 @unittest.skipUnless(shutil.which("cargo"), "needs cargo metadata")
 class RealWorkspaceTests(unittest.TestCase):
     @classmethod
@@ -107,7 +144,8 @@ class RealWorkspaceTests(unittest.TestCase):
         found = reads(self.workspace)
         self.assertIn("crates/horizon-client/assets/horizon/lang", found["horizon-client-core"])
         self.assertIn("docs/api/server-reference.md", found["horizon-server"])
-        self.assertIn("crates/horizon-core", found["horizon-world"])
+        self.assertIn("research-lock.json", found["horizon-prepare"])
+        self.assertNotIn("crates/horizon-core", found.get("horizon-world", {}))
         self.assertIn("crates", found["horizon-client-core"])
 
 

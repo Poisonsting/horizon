@@ -854,6 +854,20 @@ impl Text {
             })
             .collect()
     }
+    /// Zero-allocation equivalent of `self.plain() == target`.
+    pub fn eq_plain(&self, mut target: &str) -> bool {
+        for s in &self.rendered.spans {
+            let piece = match &s.style.inline_object {
+                Some(object) if s.text == "\u{fffc}" => object.fallback(),
+                _ => s.text.as_str(),
+            };
+            let Some(rest) = target.strip_prefix(piece) else {
+                return false;
+            };
+            target = rest;
+        }
+        target.is_empty()
+    }
     pub fn is_empty(&self) -> bool {
         self.rendered.spans.iter().all(|s| s.text.is_empty())
     }
@@ -1132,7 +1146,7 @@ fn style_json_with(
                 ClickEvent::CopyToClipboard(value) => {
                     json!({ "action": "copy_to_clipboard", "value": value })
                 }
-                ClickEvent::RunCommand(command) => {
+                ClickEvent::RunCommand(command) | ClickEvent::Profiler(command) => {
                     json!({ "action": "run_command", "command": command })
                 }
                 // ClickEvent.ShowDialog.CODEC: the dialog the server sent it with.
@@ -1147,9 +1161,6 @@ fn style_json_with(
                         event["payload"] = horizon_core::json_nbt::tag_to_json(payload).ok()?;
                     }
                     event
-                }
-                ClickEvent::Profiler(command) => {
-                    json!({ "action": "run_command", "command": command })
                 }
                 ClickEvent::OpenFile(path) => json!({ "action": "open_file", "path": path }),
             })
@@ -2131,5 +2142,31 @@ mod tests {
             ..Style::default()
         });
         assert!(text.spans[0].style.click.is_none());
+    }
+    #[test]
+    fn eq_plain_matches_plain_across_multi_span_and_inline_objects() {
+        let multi = Text::from(json!([{"text":"dead"}, {"text":"mau5","color":"gold"}]));
+        assert!(multi.eq_plain("deadmau5"));
+        assert!(!multi.eq_plain("deadmau"));
+        assert!(!multi.eq_plain("deadmau5!"));
+        assert!(!multi.eq_plain(""));
+
+        let empty = Text::from(json!(""));
+        assert!(empty.eq_plain(""));
+        assert!(!empty.eq_plain("x"));
+
+        let inline = Text::styled(
+            "\u{fffc}",
+            Style {
+                inline_object: Some(InlineObject::Atlas {
+                    atlas: "a".into(),
+                    sprite: "b".into(),
+                    fallback: "deadmau5".into(),
+                }),
+                ..Style::default()
+            },
+        );
+        assert!(inline.eq_plain("deadmau5"));
+        assert!(!inline.eq_plain("\u{fffc}"));
     }
 }
