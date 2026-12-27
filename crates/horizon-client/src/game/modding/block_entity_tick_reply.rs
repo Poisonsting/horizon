@@ -10,6 +10,13 @@ impl Game<'_> {
         entity: &mut horizon_client::containers::ModBlockEntity,
         slots: usize,
     ) -> bool {
+        if !mod_api::__private::block_entity_part_hooked(
+            mod_api::HookId::BlockEntityTick,
+            "block_entity_tick",
+            entity.id(),
+        ) {
+            return false;
+        }
         // Normalize the outgoing snapshot, not the original entity: Unchanged
         // must restore even a legacy unnormalized payload byte-for-byte.
         let mut fields = mod_api::item::containers::ModBlockEntityFields {
@@ -48,8 +55,12 @@ impl Game<'_> {
             ),
         );
         let revision = api.revision();
-        let mut reply = mod_api::BlockEntityTickReply::Changed;
-        self.native_block_entity_tick(&mut reply, pos, &mut api);
+        let mut reply = mod_api::BlockEntityTickReply::Unchanged;
+        self.native_block_entity_tick(mod_api::BlockEntityTickCall {
+            reply: &mut reply,
+            pos: [pos[0], pos[1], pos[2]],
+            entity: &mut api,
+        });
         let changed = reply == mod_api::BlockEntityTickReply::Changed;
         if changed {
             // Preserve the existing Changed normalization before checked apply.

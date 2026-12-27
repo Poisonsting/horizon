@@ -33,6 +33,7 @@ RUST_DECIDES = {"tools/ci/rust_changes.py", "tools/release_train.py"}
 # tests/test_ci_rust_changes.py, which finds every embed in the Rust sources.
 EMBEDDED = {
     "crates/horizon-chunk-codec/format.md": ("crates/horizon-chunk-codec/src/lib.rs",),
+    "crates/horizon-chunk-native/README.md": ("crates/horizon-chunk-native/src/lib.rs",),
     "crates/horizon-mod-api-gen/coverage-notes.md": ("crates/horizon-mod-api-gen/src/wire/host.rs",),
     "docs/anticheat.md": ("crates/horizon-anticheat/src/recorder.rs",),
     "docs/media/nether.webp": ("launcher/src/glass_server_dialog.rs",),
@@ -43,6 +44,7 @@ EMBEDDED = {
         "crates/horizon-client/src/advancements/tests.rs",
         "crates/horizon-client/src/game/interface/advancements/mod.rs",
     ),
+    "docs/play-with-friends.md": ("crates/horizon-relay/src/lib.rs",),
 }
 
 
@@ -87,8 +89,23 @@ WINDOWS_WASM_CHECK = {".github/workflows/ci.yml", "tools/ci/rust_changes.py", "t
 
 
 def needs_windows_wasm_cache(paths):
-    return any(path in WINDOWS_WASM_CHECK or path.startswith(("crates/horizon-mod-wasm/", ".cargo/"))
+    return any(path in WINDOWS_WASM_CHECK or path.startswith(("crates/horizon-mod-wasm/",
+                                                             "crates/horizon-chunk-store/", ".cargo/"))
                for path in paths)
+
+
+ANDROID_CHECK = {".github/workflows/android-arm64.yml", ".github/workflows/ci.yml",
+                 "tools/ci/rust_changes.py", "tools/ci/rust-version"}
+ANDROID_CHECK_PREFIXES = ("crates/horizon-threads/", "crates/horizon-system/", "crates/horizon-client-input/",
+                          "crates/horizon-client-render/", "crates/horizon-client/", "crates/horizon-client-lib/",
+                          ".cargo/", "third_party/")
+
+
+def needs_android(paths):
+    # Focus pull requests on the checked crates and build configuration. Main checks the full selection.
+    return any(path in ROOT_RUST or path in ANDROID_CHECK
+               or path.startswith(ANDROID_CHECK_PREFIXES) and needs_rust_alone([path])
+               for path in with_embedders(paths))
 
 
 # Stands for "everything changed" when no diff can be computed: a root manifest every check and shard selector
@@ -119,6 +136,7 @@ MOD_API_FILES = {"crates/horizon-client/src/game.rs", "crates/horizon-client/src
                  "tools/check_mod_api_unchanged.py", "tools/mod_api_removed_internals.txt",
                  "tools/mod_api_hook_notes_updates.txt", "Cargo.lock",
                  ".github/workflows/ci.yml", "tools/ci/rust_changes.py", "tools/ci/surface_report.py",
+                 "tools/ci/mod_api_baseline.py",
                  "tools/ci/surface.toml", "crates/horizon-core/src/nbt.rs",
                  # The toolchain the generator parses with and the layouts are compiled by.
                  "rust-toolchain", "rust-toolchain.toml", ".cargo/config.toml"}
@@ -264,3 +282,4 @@ if __name__ == "__main__":
                                     declared_internals(args.base, args.head))
             print(f"mod_api={str(mod_api).lower()}")
             print(f"windows_wasm_cache={str(needs_windows_wasm_cache(paths)).lower()}")
+            print(f"android={str(needs_android(paths)).lower()}")

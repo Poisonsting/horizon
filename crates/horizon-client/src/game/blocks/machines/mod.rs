@@ -234,6 +234,40 @@ impl Iterator for Slots<'_> {
 }
 impl ExactSizeIterator for Slots<'_> {}
 
+/// Rotate a container's face lists around the facing axis, keeping the axis
+/// itself fixed and turning the four sides clockwise.
+pub(in crate::game) fn turned_faces<T: Clone>(faces: &[T; 6], toward: Direction) -> [T; 6] {
+    use Direction::*;
+    let order: [(usize, usize); 4] = [
+        (2, 5),
+        (5, 3),
+        (3, 4),
+        (4, 2),
+    ];
+    let mut out = faces.clone();
+    out = faces.clone();
+    for (from, to) in order {
+        out[to] = faces[from].clone();
+    }
+    out[toward as usize] = faces[toward as usize].clone();
+    out
+}
+
+/// Rotate a container's face list around the facing axis: the four cardinal
+/// faces turn clockwise (north->east->south->west), down/up stay fixed, and
+/// the facing slot keeps its own value.
+pub(in crate::game) fn turn_faces<T: Clone>(faces: &[T; 6], toward: Direction) -> [T; 6] {
+    use Direction::*;
+    let order: [(usize, usize); 4] = [(2, 5), (5, 3), (3, 4), (4, 2)];
+    let mut out = faces.clone();
+    out = faces.clone();
+    for (from, to) in order {
+        out[to] = faces[from].clone();
+    }
+    out[toward as usize] = faces[toward as usize].clone();
+    out
+}
+
 pub(super) fn dir_from_name(name: &str) -> Option<Direction> {
     Some(match name {
         "down" => Direction::Down,
@@ -344,7 +378,7 @@ impl Containers<'_> {
             (BlockEntity::ChiseledBookshelf(_), _) => Kind::Bookshelf,
             (BlockEntity::Jukebox(_), _) => Kind::Jukebox,
             (_, "minecraft:hopper") => Kind::Hopper,
-            (_, n) if is_shulker_box(n) => Kind::Shulker,
+            (_, n) if crate::game::storage::is_shulker_box(&self.behaviours, self.world.block(pos.0, pos.1, pos.2)) => Kind::Shulker,
             _ => Kind::Generic,
         };
         if horizon_client::containers::is_chest_block(name) {
@@ -469,8 +503,10 @@ impl Containers<'_> {
             };
             let mut allowed = None;
             if let Ok(api) = crate::game::api_values::TryIntoApi::try_into_api(entity.as_ref()) {
+                let state = mod_api::BlockState::of(mod_api::__private::block_definitions().unwrap(), mod_api::BlockKey(self.world.block(pos.0, pos.1, pos.2).0 as u32), &[]).unwrap();
                 Game::native_can_place_item(
-                    [pos.0, pos.1, pos.2],
+                    mod_api::BlockPos::new(pos.0, pos.1, pos.2),
+                    horizon_world::registry::BlockStateId(state.block().0),
                     &api,
                     index as u32,
                     stack,
@@ -490,7 +526,7 @@ impl Containers<'_> {
                         .is_some_and(|i| i.compostable.is_some())
             }
             // ShulkerBoxBlockEntity.canPlaceItemThroughFace
-            Kind::Shulker => !is_shulker_box(&stack.item),
+            Kind::Shulker => !crate::game::storage::is_shulker_box(&self.behaviours, self.world.block(view.parts[0].0.0, view.parts[0].0.1, view.parts[0].0.2)),
             Kind::Crafter => match self.world.block_entities.get(&view.parts[0].0) {
                 Some(BlockEntity::Crafter(c)) => slot < 9 && !c.disabled[slot],
                 _ => false,
@@ -1058,13 +1094,15 @@ impl Game<'_> {
         // tryMoveInItem's setItem on an empty slot: AbstractFurnaceBlockEntity.setItem restarts
         // the cooking for a new input (a merge only grows the stack, and keeps it).
         let recipes = world_recipes!(self);
+        let loop_context_ref = &self.loop_context;
+        let items_ref = self.items().clone();
         if filled_empty
             && let Some((pos, 0)) = view.locate(slot)
             && let Some(BlockEntity::Furnace(furnace)) = self.world.block_entities.get_mut(&pos)
         {
             use horizon_client::furnace::FurnaceCooking;
             let input = furnace.items[0].take();
-            furnace.set_input(&self.loop_context, recipes, input);
+            furnace.set_input(loop_context_ref, recipes, &items_ref, input);
         }
         if success && was_empty && view.kind == Kind::Hopper {
             let dest = view.parts[0].0;
@@ -1797,6 +1835,28 @@ impl Game<'_> {
             let Some(one) = self.take_one(source, slot) else {
                 continue;
             };
+            // Extract request with the real stack leaving the source machine.
+
+            if matches!(source.kind, Kind::Mod)
+
+                && let Some((sx, sy, sz)) = source.parts.first().map(|p| p.0)
+
+                && let Some(BlockEntity::Mod(mod_entity)) = self.world.block_entities.get_mut(&(sx, sy, sz))
+
+            {
+
+                self.native_block_entity_item_extract_request(mod_api::BlockEntityItemExtractRequestCall {
+                    entity: mod_api::__private::game::block_entity_ref(mod_api::LevelRef::new(mod_api::WorldEpoch::new(self.world.game_time as u64), mod_api::DimensionKey::OVERWORLD), [sx, sy, sz], 0),
+                    pos: [sx, sy, sz],
+                    level: mod_api::LevelRef::new(mod_api::WorldEpoch::new(self.world.game_time as u64), mod_api::DimensionKey::OVERWORLD),
+                    item: mod_api::ItemStack::new(
+                        mod_api::content::registry_keys::item_key(one.item.as_ref()).unwrap(),
+                        one.count,
+                    ).unwrap(),
+                    amount: 1,
+                });
+
+            }
             match self.add_item(source_hopper, hopper, one, None) {
                 None => {
                     self.view_changed(source);

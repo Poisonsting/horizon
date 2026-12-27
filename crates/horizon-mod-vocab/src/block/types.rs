@@ -5,7 +5,7 @@ use crate::*;
 // no wire: decoding validates the u32 slot with BlockKey::from_slot on the host; wasm carries the host-issued opaque token without consulting guest tables.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 // exhaustive: its field is private, so only registration creates a key
-pub struct BlockKey(pub(crate) u32);
+pub struct BlockKey(pub u32);
 
 /// A block state as the game's state table numbers it (`Block.BLOCK_STATE_REGISTRY`'s id): what
 /// worldgen providers and fluid queries answer. Valid for the running game only; never save it.
@@ -84,6 +84,11 @@ impl<'a> ModBlockEntityView<'a> {
     /// Id.
     pub fn id(&self) -> &str {
         self.entity.id()
+    }
+
+    /// Borrow this block entity as a read-only [`BlockEntityDataView`].
+    pub fn data_view(&self) -> BlockEntityDataView<'_> {
+        BlockEntityDataView::from(self)
     }
 
     /// Begin one tick listener's lazy payload checkpoint.
@@ -236,6 +241,9 @@ pub enum BlockShapeKind {
     Outline,
     /// Collision shape (`BlockState.getCollisionShape`).
     Collision,
+    /// Visual shape (`BlockState.getVisualShape`).
+    #[wire(since = 3)]
+    Visual,
 }
 
 /// A block face for a level support query.

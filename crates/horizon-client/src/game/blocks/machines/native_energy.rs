@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 /// The amount in `nbt`: the int `energy`, as `SimpleEnergyHandler` saves it;
 /// anything else, or a negative, reads as empty.
-fn read_energy(nbt: &Compound) -> i32 {
+pub(in crate::game) fn read_energy(nbt: &Compound) -> i32 {
     match nbt.get(&JavaString::from("energy")) {
         Some(Tag::Int(energy)) => (*energy).max(0),
         _ => 0,
@@ -87,7 +87,7 @@ impl Game<'_> {
             self.journal_block_entity((x, y, z));
             if let Some(BlockEntity::Mod(m)) = self.world.block_entities.get_mut(&(x, y, z)) {
                 m.nbt.insert(JavaString::from("energy"), Tag::Int(after));
-                self.world.modified.insert((x >> 4, z >> 4));
+                self.world.mark_dirty((x >> 4, z >> 4));
             }
         }
         moved.unsigned_abs()

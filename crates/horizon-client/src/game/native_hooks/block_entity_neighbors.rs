@@ -29,6 +29,9 @@ impl horizon_world::level::BlockEntityNeighbors for GameLevel<'_> {
     ) {
         if self.native_authoritative {
             self.native_on_neighbor_change(self.dimension, pos, state, neighbor);
+            
+            // block_entity_neighbor_changed fires through native_on_neighbor_change above,
+            // which carries the real transition; no duplicate dispatch here.
         }
     }
     fn receives_weak_changes(&self, pos: BlockPos, state: BlockStateId) -> bool {

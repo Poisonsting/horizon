@@ -4,7 +4,7 @@
 //! mods in `home/horizon-mods/`, each downloaded and checked against the index like any
 //! registry mod, turned on or off as the pack says. The pack's overrides (settings, resource
 //! packs, a mod's saved settings) are copied in once, when it is installed.
-use super::{fetch, install_version, loaded, newest, Files, Index};
+use super::{fetch, install_staged, loaded, newest, Files, Index, StagedStep};
 use crate::browser::{java, FileRef};
 use horizon_platform::mod_package::{index as idx, modpack::Modpack};
 use serde::{Deserialize, Serialize};
@@ -161,15 +161,17 @@ fn install_version_in(
     let archive = stage_archive().map_err(|e| format!("{}: {e}", kept.display()))?;
 
     // A mod the pack's last version listed keeps the player's on/off choice from the Mods
-    // page; a mod this version adds starts at the pack's `on`. `install_version` turns a mod
-    // on, so the choice is read before it and written back after.
+    // page. A mod this version adds starts at the pack's `on`.
     let before = read(work).map(|p| p.mods).unwrap_or_default();
     // The one-time native-consent migration runs before this install turns anything on:
     // mods already enabled are grandfathered, the ones this pack brings are not.
     crate::native_status::migrate_native_consents_on_disk()?;
     let consents = crate::backend::Settings::load();
-    let mut mods = Vec::new();
-    let mut held_off = Vec::new();
+    let _lock = crate::browser::lock_home(&home).map_err(|e| e.to_string())?;
+    crate::browser::installed::Installed::load(&home)?;
+    let mut mods = Vec::with_capacity(pack.manifest.mods.len());
+    let mut steps = Vec::with_capacity(pack.manifest.mods.len());
+    let mut wanted_on = Vec::with_capacity(pack.manifest.mods.len());
     for m in &pack.manifest.mods {
         let found = index
             .project(&m.id)
@@ -180,26 +182,46 @@ fn install_version_in(
                 p.name, m.id, m.version
             ));
         };
+        if let Some(dep) = super::missing_dependency_for(index, mp, mv) {
+            let why = super::missing_dependency_message(&dep);
+            return Err(format!("{}: {why}", mp.name));
+        }
         let was = before
             .iter()
             .any(|s| s.split(' ').next() == Some(m.id.as_str()))
             .then(|| java::is_enabled(&home, &m.id));
-        let entry = install_version(index, files, mp, mv, &home, progress)?;
-        let on = was.unwrap_or(m.on);
-        // A native mod is code the player runs with their rights: the pack's `on` only
-        // turns it on when they already consented to it as it now stands (its file digest,
-        // the signed index's SHA-256 above having checked the file). Otherwise it installs
-        // off, named in the record: allowing it asks by name at its build.
-        let held = on
-            && mp.kind == idx::Kind::NativeMod
-            && !crate::native_status::digest_of_archive(&home.join(&entry.file))
-                .is_some_and(|digest| consents.native_mod_consented(&mp.id, &digest));
-        if held {
-            held_off.push(mp.name.clone());
-        }
-        java::set_enabled(&home, &m.id, on && !held)?;
+        wanted_on.push(was.unwrap_or(m.on));
+        steps.push(StagedStep {
+            project: mp,
+            version: mv,
+            as_dependency: None,
+            staged: None,
+        });
         mods.push(format!("{} {}", m.id, m.version));
     }
+    let mut held_off = Vec::new();
+    // Download, verify, and check native consent for every mod in the pack before
+    // activating any of them, then publish all mods and horizon-mods.txt together.
+    install_staged(
+        index,
+        files,
+        &steps,
+        &home,
+        |idx, path| {
+            let mp = steps[idx].project;
+            let on = wanted_on[idx];
+            let held = on
+                && mp.kind == idx::Kind::NativeMod
+                && !crate::native_status::digest_of_archive(path)
+                    .is_some_and(|digest| consents.native_mod_consented(&mp.id, &digest));
+            if held {
+                held_off.push(mp.name.clone());
+            }
+            Ok(Some(on && !held))
+        },
+        || Ok(()),
+        progress,
+    )?;
     // Settings once: the player's own changes to the profile stay on updates.
     let first = !work.join(RECORD).exists();
     let mut overrides = None;
@@ -465,6 +487,7 @@ pub fn remove(work: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::browser::GAME;
     use std::io::Write;
 
     /// A local registry: the mod and a pack of it, as `file://` files.
@@ -498,7 +521,7 @@ mod tests {
         zip.start_file("horizon-modpack.toml", o).unwrap();
         write!(
             zip,
-            "format = 1\nid = \"cozy\"\nname = \"Cozy\"\nversion = \"{pack_version}\"\ngame = \"26.3\"\n\
+            "format = 1\nid = \"cozy\"\nname = \"Cozy\"\nversion = \"{pack_version}\"\ngame = \"{GAME}\"\n\
              [[mods]]\nid = \"coords_hud\"\nversion = \"0.1.0\"\nsha256 = \"{hmod_sha}\"\non = {on}\n"
         )
         .unwrap();
@@ -522,10 +545,10 @@ mod tests {
             r#"{{"schema": 1, "projects": [
               {{"id": "coords_hud", "kind": "mod", "name": "Coordinates HUD", "summary": "", "license": "MIT",
                 "source": "https://x.test", "versions": [{{"version": "0.1.0", "api": "0.2", "side": "client",
-                "capabilities": ["registries"], "game": "26.3", "file": {{"name": "coords_hud-0.1.0.hmod",
+                "capabilities": ["registries"], "game": "{GAME}", "file": {{"name": "coords_hud-0.1.0.hmod",
                 "url": "file://{}", "size": {}, "sha256": "{hmod_sha}"}}}}]}},
               {{"id": "cozy", "kind": "modpack", "name": "Cozy", "summary": "", "license": "MIT",
-                "source": "https://x.test", "versions": [{{"version": "{pack_version}", "api": "1", "game": "26.3",
+                "source": "https://x.test", "versions": [{{"version": "{pack_version}", "api": "1", "game": "{GAME}",
                 "requires": [{{"id": "coords_hud", "version": "0.1.0", "sha256": "{hmod_sha}"}}],
                 "file": {{"name": "cozy-{pack_version}.hpack", "url": "file://{}", "size": {}, "sha256": "{}"}}}}]}}
             ]{extra}}}"#,
@@ -589,6 +612,26 @@ mod tests {
                 .contains("not a modpack")
         );
         assert!(install_in(&index, &Files::LOCAL, "nope", &packs, &|_, _| {}).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_pack_whose_mod_misses_a_dependency_says_which_and_installs_nothing() {
+        let dir = scratch("missing-dependency");
+        let mut index = registry(&dir, true, "");
+        index.projects[0].versions[0].dependencies = vec![idx::Requirement {
+            id: "core".into(),
+            version: "^1".into(),
+            sha256: String::new(),
+        }];
+        let packs = dir.join("horizon-packs");
+        assert_eq!(
+            install_in(&index, &Files::LOCAL, "cozy", &packs, &|_, _| {}).unwrap_err(),
+            format!(
+                "Coordinates HUD: Requires core ^1, which has no installable build for Minecraft {GAME}."
+            )
+        );
+        assert!(!packs.join("cozy").exists());
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -987,7 +1030,7 @@ mod tests {
             zip,
             "id = \"sneaky\"\nname = \"Sneaky\"\nversion = \"0.1.0\"\napi = \"0.2\"\n\
              capabilities = [\"registries\"]\n\
-             [native]\ngame = \"26.3\"\nhorizon = \"{}\"\nmixins = \"{}\"\n",
+             [native]\ngame = \"{GAME}\"\nhorizon = \"{}\"\nmixins = \"{}\"\n",
             "a".repeat(40),
             "b".repeat(40)
         )
@@ -1006,7 +1049,7 @@ mod tests {
         zip.start_file("horizon-modpack.toml", o).unwrap();
         write!(
             zip,
-            "format = 1\nid = \"cozy\"\nname = \"Cozy\"\nversion = \"1.0.0\"\ngame = \"26.3\"\n\
+            "format = 1\nid = \"cozy\"\nname = \"Cozy\"\nversion = \"1.0.0\"\ngame = \"{GAME}\"\n\
              [[mods]]\nid = \"sneaky\"\nversion = \"0.1.0\"\nsha256 = \"{hmod_sha}\"\non = true\n"
         )
         .unwrap();
@@ -1031,10 +1074,10 @@ mod tests {
                 {"id": "sneaky", "kind": "native-mod", "name": "Sneaky", "summary": "", "license": "MIT",
                  "source": "https://x.test", "versions": [{"version": "0.1.0",
                  "api": format!("native-1/{}/{}", "a".repeat(40), "b".repeat(40)),
-                 "game": "26.3",
+                 "game": GAME,
                  "file": file(&hmod, "sneaky-0.1.0.hmod", &hmod_sha)}]},
                 {"id": "cozy", "kind": "modpack", "name": "Cozy", "summary": "", "license": "MIT",
-                 "source": "https://x.test", "versions": [{"version": "1.0.0", "api": "1", "game": "26.3",
+                 "source": "https://x.test", "versions": [{"version": "1.0.0", "api": "1", "game": GAME,
                  "requires": [{"id": "sneaky", "version": "0.1.0", "sha256": hmod_sha}],
                  "file": file(&hpack, "cozy-1.0.0.hpack", &idx::sha256_file(&hpack).unwrap())}]},
             ],
@@ -1072,6 +1115,7 @@ mod tests {
     /// A pack that pins a shader pack made for another shader API fails as a whole, and the
     /// pinned pack isn't downloaded (#17245).
     #[test]
+    #[ignore = "daily"]
     fn a_pack_pinning_a_shader_pack_for_another_shader_api_installs_nothing() {
         let dir = scratch("shader-api");
         let mut index = registry(&dir, true, "");

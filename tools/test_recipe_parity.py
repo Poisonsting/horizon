@@ -228,6 +228,17 @@ def special_cases(g, n):
         yield craft_case(place(rng, junk, 3), 3)
 
 
+def clone_limit_cases():
+    """Copies of a book and of a map that have a stack limit of their own."""
+    content = '{title:{raw:"T"},author:"A",generation:0,pages:[{raw:"p1"}]}'
+    for limit in [None, 1, 2, 3, 99]:
+        own = {} if limit is None else {'max_stack_size': str(limit)}
+        for blanks in range(1, 4):
+            for original, blank in [(stack('minecraft:written_book', written_book_content=content, **own), 'minecraft:writable_book'),
+                                    (stack('minecraft:filled_map', map_id='1', **own), 'minecraft:map')]:
+                yield craft_case([original] + [stack(blank)] * blanks + ['-'] * (3 - blanks), 2)
+
+
 def smithing_cases(g):
     rng = g.rng
     for recipe in g.recipes:
@@ -277,16 +288,20 @@ def main():
     parser.add_argument('--random', type=int, default=4000)
     parser.add_argument('--limit', type=int, default=3)
     parser.add_argument('--smithing-transforms-only', action='store_true')
+    parser.add_argument('--ingredients-only', action='store_true')
     args = parser.parse_args()
     work = lib.work_dir('recipe-parity')
     vanilla = lib.Vanilla(work)
     vanilla.compile('ParityData', 'VanillaRecipeOracle')
-    if args.smithing_transforms_only:
-        cases = list(smithing_transform_cases())
+    ingredients = ['ingredient\t' + json.dumps(value) for value in (
+        ['minecraft:stone', 42], 'minecraft:air', ['minecraft:stone', 'minecraft:air'],
+        ['minecraft:stone', 'minecraft:apple'], '#test:with_air')]
+    if args.smithing_transforms_only or args.ingredients_only:
+        cases = ingredients if args.ingredients_only else list(smithing_transform_cases())
         (work / 'cases.txt').write_text(''.join(c + '\n' for c in cases))
         vanilla.run('VanillaRecipeOracle', work / 'cases.txt', work / 'native.txt')
         lib.cargo_example('horizon-client', 'recipe_fixture', lib.RESOURCES, work / 'cases.txt', work / 'rust.txt')
-        raise SystemExit(bool(lib.compare(cases, work / 'native.txt', work / 'rust.txt', lambda *_: 'smithing transform', limit=args.limit)))
+        raise SystemExit(bool(lib.compare(cases, work / 'native.txt', work / 'rust.txt', lambda case, _: case.split('\t')[0], limit=args.limit)))
     vanilla.run('VanillaRecipeOracle', 'dump', work / 'recipes.jsonl')
     recipes = [json.loads(line) for line in (work / 'recipes.jsonl').read_text().splitlines()]
     # Shaped recipes: widths come from the data pack.
@@ -303,6 +318,7 @@ def main():
     g = Gen(rng, items, recipes, patterns)
     cases = list(recipe_cases(g, args.variants))
     cases += list(special_cases(g, args.specials))
+    cases += list(clone_limit_cases())
     pool = [k for k in items if not k.endswith('_spawn_egg') and k != 'minecraft:air']
     interesting = [f'minecraft:{d}_dye' for d in DYES] + ['minecraft:paper', 'minecraft:gunpowder', 'minecraft:bowl', 'minecraft:stick',
                                                           'minecraft:milk_bucket', 'minecraft:honey_bottle', 'minecraft:water_bucket']
@@ -317,6 +333,7 @@ def main():
         cases.append('stonecut\t' + stack(item))
     cases += list(smithing_cases(g))
     cases += list(smithing_transform_cases())
+    cases += ingredients
     (work / 'cases.txt').write_text(''.join(c + '\n' for c in cases))
     vanilla.run('VanillaRecipeOracle', work / 'cases.txt', work / 'native.txt')
     lib.cargo_example('horizon-client', 'recipe_fixture', lib.RESOURCES, work / 'cases.txt', work / 'rust.txt')
