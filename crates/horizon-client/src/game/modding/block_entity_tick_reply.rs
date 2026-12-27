@@ -56,7 +56,11 @@ impl Game<'_> {
         );
         let revision = api.revision();
         let mut reply = mod_api::BlockEntityTickReply::Unchanged;
-        self.native_block_entity_tick(&mut reply, pos, &mut api);
+        self.native_block_entity_tick(mod_api::BlockEntityTickCall {
+            reply: &mut reply,
+            pos: [pos[0], pos[1], pos[2]],
+            entity: &mut api,
+        });
         let changed = reply == mod_api::BlockEntityTickReply::Changed;
         if changed {
             // Preserve the existing Changed normalization before checked apply.

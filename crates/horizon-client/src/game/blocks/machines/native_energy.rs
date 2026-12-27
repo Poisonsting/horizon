@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 /// The amount in `nbt`: the int `energy`, as `SimpleEnergyHandler` saves it;
 /// anything else, or a negative, reads as empty.
-fn read_energy(nbt: &Compound) -> i32 {
+pub(in crate::game) fn read_energy(nbt: &Compound) -> i32 {
     match nbt.get(&JavaString::from("energy")) {
         Some(Tag::Int(energy)) => (*energy).max(0),
         _ => 0,

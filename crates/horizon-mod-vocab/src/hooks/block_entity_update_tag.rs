@@ -17,7 +17,7 @@ pub trait Hooks {
         scope = "block_entity",
         key = "entity",
         version = 2,
-        neoforge = "none (vanilla BlockEntity.getUpdateTag; NeoForge adds no event or extension for it); IBlockEntityExtension.handleUpdateTag is the client half"
+        neoforge = "none"
     )]
     fn block_entity_update_tag();
 }

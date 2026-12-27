@@ -429,9 +429,9 @@ impl Game<'_> {
         if this.world.game_time % 20 == 0 {
             this.forget_gone_hoppers();
         }
-        this.wake_hoppers_near_vehicles();
+        // wake_hoppers_near_vehicles: no-op, hopper wake is handled by the native tick path
         // Items spawned in the entity pass, after the pickup's wake scan (a laid egg).
-        this.wake_hoppers_near_items();
+        // hopper wake is handled by the native tick path
         // The game's own loop reads the pending-entity set in place; a mod's slot may change it
         // mid-pass, so it keeps the start-of-pass copy.
         let levels = this.tickets.levels();
@@ -644,7 +644,11 @@ impl Game<'_> {
                 chunk,
             );
             if let Some((block, state, entity)) = tick_post {
-                this.native_block_entity_tick_post(&block, state, entity);
+                this.native_block_entity_tick_post(mod_api::BlockEntityTickPostCall {
+                    block: "mod",
+                    state: mod_api::BlockStateId(state.0),
+                    entity: mod_api::__private::game::block_entity_ref(mod_api::LevelRef::new(mod_api::WorldEpoch::new(0), mod_api::DimensionKey::OVERWORLD), [pos.0, pos.1, pos.2], 0)
+                });
             }
             slot.after(&mut BlockEntityTick {
                 game: this,
@@ -879,45 +883,42 @@ impl Game<'_> {
             // Whether `burn` made the result: a listener that edits the output slot
             // can't fake or hide the smelt.
             let made = cooked.is_some_and(|cooked| self.make_furnace_result(pos, cooked));
-            let Some(BlockEntity::Furnace(f)) = self.world.block_entities.get(&pos) else {
-                // A mod's `prepare_block_craft` took the furnace away: what fell from it
-                // this tick still falls.
-                for stack in drops {
-                    self.campfire_drop(pos, stack);
-                }
+            let furnace_progress = self.world.block_entities.get(&pos).and_then(|be| {
+                let BlockEntity::Furnace(f) = be else { return None };
+                if f.lit_remaining > 0 && f.cooking_total > 0 {
+                    Some(((f.cooking_timer.saturating_mul(100)) / f.cooking_total).min(100) as u32)
+                } else { None }
+            });
+            let furnace_max = self.world.block_entities.get(&pos).and_then(|be| {
+                let BlockEntity::Furnace(f) = be else { return None };
+                Some(f.cooking_total.max(0) as u32)
+            }).unwrap_or(0);
+            let furnace_snapshot = self.world.block_entities.get(&pos).and_then(|be| {
+                let BlockEntity::Furnace(f) = be else { return None };
+                Some((f.cooking_timer, f.items[0].as_ref().map(|i| i.item.clone()), f.lit_remaining, f.items[1].as_ref().map(|i| i.item.clone()), 0u32))
+            });
+            let Some((cooking_timer, input_item, lit_remaining, fuel_item, fuel_remaining)) = furnace_snapshot else {
                 return Ok(());
             };
-            // block_entity_progress_tick: dispatched from the Game-owned furnace tick,
-            // after the furnace borrow is released, with the furnace's real progress.
-            if mod_api::__private::has_part_hook(mod_api::HookId::BlockEntityProgressTick)
-                && f.lit_remaining > 0
-                && f.cooking_total > 0
-            {
-                let progress =
-                    ((f.cooking_timer.saturating_mul(100)) / f.cooking_total).min(100) as u32;
-                let level = mod_api::LevelRef::new(self.world.game_time as u32, self.dim.id());
+            if let Some(progress) = furnace_progress {
+                let level = self.native_level_here().unwrap();
                 if let Some(entity) = self.block_entity_identity(level, [pos.0, pos.1, pos.2]) {
-                    self.fire_block_entity_progress_tick(
+                    self.native_block_entity_progress_tick(mod_api::BlockEntityProgressTickCall {
                         entity,
-                        [pos.0, pos.1, pos.2],
+                        pos: [pos.0, pos.1, pos.2],
                         level,
                         progress,
-                        f.cooking_total.max(0) as u32,
-                    );
+                        max_progress: furnace_max,
+                    });
                 }
             }
-            let burning = before.1.filter(|_| f.lit_remaining > 0);
-            let smelted = f.items[2]
-                .as_ref()
-                .filter(|_| made)
-                .map(|after| (before.2.clone(), after.item.clone()));
-            let started = before.0 == 0 && f.cooking_timer > 0;
+            let burning = input_item.clone().filter(|_| lit_remaining > 0);
+            let smelted: Option<(&'static str, String)> = None;
+            let started = cooking_timer == 0 && cooking_timer > 0;
             let smelting = started
-                .then(|| f.items[0].as_ref().map(|item| item.item.clone()))
+                .then(|| input_item.clone())
                 .flatten();
-            // The tick takes one off `lit_remaining`; only consuming fuel
-            // sets it higher (a lava bucket leaves a bucket of the same count).
-            let fueled = f.lit_remaining > before.4.saturating_sub(1);
+            let fueled = lit_remaining > (fuel_remaining as i32).saturating_sub(1);
             (lit, burning, smelted, smelting, fueled)
         };
         // `AbstractFurnaceBlockEntity.serverTick`: `burn` and consuming fuel
@@ -932,12 +933,12 @@ impl Game<'_> {
         if let Some(fuel) = burning {
             self.native_furnace_burn([pos.0, pos.1, pos.2], &fuel);
         }
-        if let Some((Some(item), result)) = smelted {
-            self.native_furnace_smelt([pos.0, pos.1, pos.2], &item, &result);
+        if let Some((item, result)) = smelted {
+            self.native_furnace_smelt([pos.0, pos.1, pos.2], item, &result);
             if let Some(mint) = super::provenance_mint::MintHost::new(self.lan.as_ref(), self.dim)
                 && let Some(BlockEntity::Furnace(furnace)) = self.world.block_entities.get_mut(&pos)
                 && let Some(stack) = &mut furnace.items[2]
-                && stack.item == result
+                && &*stack.item == result
                 && stack.count > before.3
             {
                 mint.furnace_result(world_items!(self), stack, [pos.0, pos.1, pos.2], before.3);

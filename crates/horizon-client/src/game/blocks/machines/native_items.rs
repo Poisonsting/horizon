@@ -239,7 +239,7 @@ impl Game<'_> {
             return self.composter_capability_extract([x, y, z], count);
         }
         if view.kind == Kind::Pot {
-            return self.pot_take_amount(view.parts[0].0, count);
+            return self.pot_take_one(view.parts[0].0);
         }
         let target = self.slot_mut_at(view, slot)?;
         let current = target.as_mut()?;

@@ -102,6 +102,7 @@ impl Game<'_> {
         let state = self.world.block(pos.0, pos.1, pos.2);
         let triggered = self.containers().prop(state, "triggered") == Some("true");
         let mut finished = false;
+        let mut signal_changed: Option<(u8, u8)> = None;
         if let Some(BlockEntity::Crafter(c)) = self.world.block_entities.get_mut(&pos) {
             // CrafterBlock.neighborChanged sets the flag with the state; a
             // loaded crafter keeps its saved flag until then.
@@ -109,15 +110,9 @@ impl Game<'_> {
                 let old_signal = c.triggered as u8;
                 let new_signal = i32::from(triggered) as u8;
                 c.triggered = i32::from(triggered);
-                
+
                 // Fire block_signal_changed hook with complete signal data
-                let block_state = self.world.block(pos.0, pos.1, pos.2);
-                self.fire_block_signal_changed(
-                    mod_api::BlockState::new(block_state.0 as u16),
-                    mod_api::LevelRef::new(self.world.game_time as u32, self.dim.id()),
-                    old_signal,
-                    new_signal,
-                );
+                signal_changed = Some((old_signal, new_signal));
             }
             c.state_triggered = Some(triggered);
             let remaining = c.crafting_ticks - 1;
@@ -125,6 +120,23 @@ impl Game<'_> {
                 c.crafting_ticks = remaining;
                 finished = remaining == 0;
             }
+        }
+        if let Some((old_signal, new_signal)) = signal_changed {
+            let level_ref = mod_api::LevelRef::new(
+                mod_api::WorldEpoch::new(self.world.game_time as u64),
+                mod_api::DimensionKey::OVERWORLD,
+            );
+            self.native_block_signal_changed(mod_api::BlockSignalChangedCall {
+                block_state: mod_api::BlockState::of(
+                    mod_api::__private::block_definitions().unwrap(),
+                    mod_api::BlockKey(state.0 as u32),
+                    &[],
+                ).unwrap(),
+                level: level_ref,
+                pos: [pos.0, pos.1, pos.2],
+                old_signal,
+                new_signal,
+            });
         }
         if finished {
             self.set_bool_prop(

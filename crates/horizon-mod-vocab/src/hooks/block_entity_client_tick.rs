@@ -35,7 +35,7 @@ once it is removed, replaced or unloaded: stop what you keep for it then. It nev
         contract = "listen",
         scope = "block_entity",
         key = "entity",
-        neoforge = "none (vanilla BlockEntityTicker from EntityBlock.getTicker with the client level; NeoForge adds no event)"
+        neoforge = "none"
     )]
     fn block_entity_client_tick();
 }

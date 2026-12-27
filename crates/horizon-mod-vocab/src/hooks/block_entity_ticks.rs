@@ -12,7 +12,7 @@ pub trait Hooks {
         scope = "block_entity",
         key = "block",
         host = "read",
-        neoforge = "none (vanilla EntityBlock.getTicker; NeoForge adds no event or extension for it)"
+        neoforge = "none"
     )]
     fn block_entity_ticks();
 }

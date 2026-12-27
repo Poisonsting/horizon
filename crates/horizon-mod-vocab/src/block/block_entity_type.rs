@@ -171,11 +171,15 @@ impl crate::BlockEntityTypeAddBlocksEvent<'_> {
         mut predicate: impl FnMut(BlockEntityTypeKey) -> bool,
         blocks: &[crate::BlockKey],
     ) {
-        for &kind in self.types {
-            if predicate(kind) {
-                self.additions
-                    .extend(blocks.iter().map(|&block| (kind, block)));
-            }
+        let qualifying: Vec<BlockEntityTypeKey> = self
+            .additions
+            .iter()
+            .map(|&(kind, _)| kind)
+            .filter(|&kind| predicate(kind))
+            .collect();
+        for kind in qualifying {
+            self.additions
+                .extend(blocks.iter().map(|&block| (kind, block)));
         }
     }
 }

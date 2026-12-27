@@ -18,7 +18,7 @@ pub(crate) mod payload_budget;
 pub(crate) mod payload_codec;
 pub(crate) mod payload_schema;
 pub(crate) mod registry_entry;
-pub(crate) mod registry_keys;
+pub mod registry_keys;
 pub(crate) mod resource;
 pub(crate) mod resource_wrappers;
 pub(crate) mod storage_view;

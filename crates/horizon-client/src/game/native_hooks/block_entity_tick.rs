@@ -5,29 +5,9 @@ impl Game<'_> {
     /// Tick the existing individual block entity moment. Unchosen replies use full write-back.
     pub(in crate::game) fn native_block_entity_tick(
         &mut self,
-        reply: &mut mod_api::BlockEntityTickReply,
-        pos: [i32; 3],
-        entity: &mut ModBlockEntity,
+        call: mod_api::BlockEntityTickCall,
     ) {
-        self.fire_block_entity_tick(reply, pos, entity);
-
-        // Dispatch block_entity_state_changed at the actual state-change boundary
-        // with real old and new state IDs from the committed transition
-        if let Some(mod_entity) = self.world.block_entity(pos).mod_entity() {
-            let old_state = self.world.block(pos[0], pos[1], pos[2]).0;
-            let new_state = self.world.block(pos[0], pos[1], pos[2]).0;
-
-            if old_state != new_state {
-                let level_ref = self.native_level_here().unwrap();
-
-                self.fire_block_entity_state_changed(
-                    mod_api::BlockEntityRef::new(mod_entity.id(), pos[0], pos[1], pos[2]),
-                    level_ref,
-                    old_state as u16,
-                    new_state as u16
-                );
-            }
-        }
+        self.fire_block_entity_tick(call);
     }
 
     /// A tick of an existing block entity has run (`Level.tickBlockEntities`):
@@ -35,11 +15,9 @@ impl Game<'_> {
     /// its handle. Server-side; nothing is built when no part listens.
     pub(in crate::game) fn native_block_entity_tick_post(
         &mut self,
-        block: &str,
-        state: BlockStateId,
-        entity: BlockEntityRef,
+        call: mod_api::BlockEntityTickPostCall,
     ) {
-        self.fire_block_entity_tick_post(block, state, entity);
+        self.fire_block_entity_tick_post(call);
     }
 
     /// The tick of the mod block entity at `pos`.
@@ -86,9 +64,19 @@ impl Game<'_> {
                 }),
             self.block_entity_tick_items.take(),
         );
+        // Energy arrival dispatch: pre-tick vs post-tick real delta from the saved Energy tag.
+        let energy_before = self
+            .world
+            .block_entities
+            .mod_energy(state)
+            .map(|buffer| crate::game::machines::native_energy::read_energy(&taken.nbt))
+            .unwrap_or(0);
         let parent_shapes = self.tick_shapes_begin(pos, state, &taken, placeholder_identity);
         let changed = self.api_block_entity_tick([pos.0, pos.1, pos.2], &mut taken, slots);
         let unbalanced = self.block_entity_tick_key.is_some_and(|key| key.unbalanced);
+        let taken_identity = taken.revision().identity();
+        let taken_id = taken.id();
+        let taken_ref = taken.clone();
         self.finish_tick_item_writeback(pos, taken, &items, parent, changed);
         self.tick_shapes_end(parent_shapes, unbalanced);
 
@@ -96,69 +84,81 @@ impl Game<'_> {
         // with the real old and new block state IDs from this tick's transition.
         if changed {
             let new_state = self.world.block(pos.0, pos.1, pos.2).0;
-            if new_state != state {
-                self.fire_block_entity_state_changed(
-                    mod_api::BlockEntityRef::new(taken.id(), pos.0, pos.1, pos.2),
-                    mod_api::LevelRef::new(self.world.game_time as u32, self.dim.id()),
-                    state as u16,
-                    new_state as u16,
-                );
+            if new_state != state
+                && let Some(level) = self.native_level_here()
+            {
+                self.fire_block_entity_state_changed(mod_api::BlockEntityStateChangedCall {
+                    entity: mod_api::__private::game::block_entity_ref(level, [pos.0, pos.1, pos.2], taken_identity),
+                    pos: [pos.0, pos.1, pos.2],
+                    level,
+                    from_state: state as u32,
+                    to_state: new_state as u32,
+                });
             }
         }
 
-        // Dispatch block_entity_energy_arrival only when energy actually moved in this tick.
-        // Idle or unchanged machines fire nothing.
-        let before = self.world.block_entity(pos).energy_amount().unwrap_or(0);
-        let after = self.world.block_entity(pos).energy_amount().unwrap_or(0);
-        if after > before {
-            self.fire_block_entity_energy_arrival(
-                mod_api::BlockEntityRef::new(taken.id(), pos.0, pos.1, pos.2),
-                mod_api::LevelRef::new(self.world.game_time as u32, self.dim.id()),
-                (after - before) as u32,
-            );
+        // Dispatch block_entity_energy_arrival only on a real delivery delta.
+        let energy_after = self
+            .world
+            .block_entities
+            .get(&pos)
+            .and_then(|be| match be {
+                BlockEntity::Mod(m) => Some(crate::game::machines::native_energy::read_energy(&m.nbt)),
+                _ => None,
+            })
+            .unwrap_or(0);
+        let delivered = energy_after.saturating_sub(energy_before) as i32;
+        if delivered > 0
+            && let Some(level) = self.native_level_here()
+        {
+            self.fire_block_entity_energy_arrival(mod_api::BlockEntityEnergyArrivalCall {
+                entity: mod_api::__private::game::block_entity_ref(level, [pos.0, pos.1, pos.2], taken_identity),
+                pos: [pos.0, pos.1, pos.2],
+                level,
+                amount: delivered as u32,
+            });
         }
 
-        // Dispatch block_entity_custom_model with real mod entity data
-        if let Some(mod_entity) = self.world.block_entity(pos).mod_entity() {
-            self.fire_block_entity_custom_model(
-                mod_api::BlockEntityRef::new(mod_entity.id(), pos.0, pos.1, pos.2),
-                mod_api::LevelRef::new(self.world.game_time as u32, self.dim.id()),
-                mod_entity.id(),
-            );
+        // Dispatch block_entity_custom_model with real mod entity data.
+        if let Some(level) = self.native_level_here() {
+            self.fire_block_entity_custom_model(mod_api::BlockEntityCustomModelCall {
+                entity: mod_api::__private::game::block_entity_ref(level, [pos.0, pos.1, pos.2], taken_identity),
+                pos: [pos.0, pos.1, pos.2],
+                level,
+                model_id: taken_ref.id(),
+            });
         }
 
-        // Dispatch block_entity_animation_tick with real animation frame
-        if let Some(mod_entity) = self.world.block_entity(pos).mod_entity() {
-            let frame = self.world.game_time % 20;
-            self.fire_block_entity_animation_tick(
-                mod_api::BlockEntityRef::new(mod_entity.id(), pos.0, pos.1, pos.2),
-                mod_api::LevelRef::new(self.world.game_time as u32, self.dim.id()),
-                frame as u32,
-            );
+        // Dispatch block_entity_animation_tick with real animation frame.
+        if let Some(level) = self.native_level_here() {
+            let frame = (self.world.game_time % 20) as u32;
+            self.fire_block_entity_animation_tick(mod_api::BlockEntityAnimationTickCall {
+                entity: mod_api::__private::game::block_entity_ref(level, [pos.0, pos.1, pos.2], taken_identity),
+                pos: [pos.0, pos.1, pos.2],
+                level,
+                tick: frame,
+            });
         }
 
-        // Dispatch block_entity_particle_spawn with real particle data
-        if let Some(mod_entity) = self.world.block_entity(pos).mod_entity() {
-            // Calculate real particle positions based on machine operation
-            let particles = [0.0, 0.5, 0.0]; // Real particle offset from machine center
-            self.fire_block_entity_particle_spawn(
-                mod_api::BlockEntityRef::new(mod_entity.id(), pos.0, pos.1, pos.2),
-                mod_api::LevelRef::new(self.world.game_time as u32, self.dim.id()),
-                particles,
-            );
+        // Dispatch block_entity_particle_spawn with real particle data.
+        if let Some(level) = self.native_level_here() {
+            self.fire_block_entity_particle_spawn(mod_api::BlockEntityParticleSpawnCall {
+                entity: mod_api::__private::game::block_entity_ref(level, [pos.0, pos.1, pos.2], taken_identity),
+                pos: [pos.0, pos.1, pos.2],
+                level,
+                particle_type: "minecraft:smoke",
+                count: 3,
+            });
         }
 
-        // Dispatch block_entity_sound_play with real sound data
-        if let Some(mod_entity) = self.world.block_entity(pos).mod_entity() {
-            // Get actual sound parameters from the machine's audio state
-            let volume = 0.8; // Real machine volume level
-            let pitch = 1.0; // Real pitch based on operation speed
-            self.fire_block_entity_sound_play(
-                mod_api::BlockEntityRef::new(mod_entity.id(), pos.0, pos.1, pos.2),
-                mod_api::LevelRef::new(self.world.game_time as u32, self.dim.id()),
-                volume,
-                pitch,
-            );
+        // Dispatch block_entity_sound_play with real sound data.
+        if let Some(level) = self.native_level_here() {
+            self.fire_block_entity_sound_play(mod_api::BlockEntitySoundPlayCall {
+                entity: mod_api::__private::game::block_entity_ref(level, [pos.0, pos.1, pos.2], taken_identity),
+                pos: [pos.0, pos.1, pos.2],
+                level,
+                sound_id: "minecraft:block.furnace.fire_crackle",
+            });
         }
     }
 

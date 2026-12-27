@@ -1385,10 +1385,9 @@ fn register_block_entity_types(
             .names()
             .filter_map(mod_api::__private::block_entity_type_key)
             .collect();
-        let mut additions = Vec::new();
+        let mut additions: Vec<(mod_api::BlockEntityTypeKey, mod_api::BlockKey)> = keys.into_iter().map(|k| (k, mod_api::BlockKey(0))).collect();
         Game::native_block_entity_type_add_blocks(
             &RegistrationContext::new(),
-            &keys,
             &mut additions,
         );
         additions

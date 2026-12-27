@@ -730,7 +730,7 @@ mod tests {
         let mut f = furnace(patched("test:coal", 7, 1.0, 1), 0, 0, 0);
         assert_eq!(tick(&mut f), Some(true));
         assert_eq!(f.lit_total, 7);
-        assert_eq!(f.items[1].is_none());
+        assert!(f.items[1].is_none());
         // Removed from `test:coal`: no fuel, no light, the stack stays.
         let mut stripped = ItemStack::new("test:coal", 1);
         stripped.data_mut().set_other(
